@@ -139,7 +139,12 @@ def call(kind, name, inputs, outputs, instance=None, inouts=()):
     pins = [f'{pin}|1|{direction}'
             for direction, group in ((0, inputs), (2, inouts), (1, outputs)) for pin, _ in group]
     words = [f'CALL_{kind}', name, *([instance] if instance else []), *operands]
-    return dict(kind=15 if instance else 16, text=' '.join(words), width=5,
+    # Native AutoShop FB/FC box width: blocks with no outputs and short names/inputs (e.g. axisControl)
+    # render at width=4; overshooting to width=5 causes AutoShop paste to backfill a stray WIRE_H (kind=7).
+    max_in_arg = max((len(v) for _, v in (*inputs, *inouts)), default=0)
+    max_in_pin = max((len(p) for p, _ in (*inputs, *inouts)), default=0)
+    box_w = 4 if (len(outputs) == 0 and len(name) <= 14 and max_in_arg <= 16 and max_in_pin <= 14) else 5
+    return dict(kind=15 if instance else 16, text=' '.join(words), width=box_w,
                 height=2 + 2 * max(len(inputs) + len(inouts), len(outputs)),
                 extra=dict(pou=name, instance=instance, ins=len(inputs) + len(inouts), outs=len(outputs),
                            operands=operands, pins=pins))

@@ -925,15 +925,17 @@ def live_paste_ladder(
                     # Preserve exact parallel branch topology atomically
                     _put_clipboard_items([(fmt_ld, full_clip, max(8192, len(full_clip) + 128))])
                     _send_vk_chord([0x11, ord("V")])
-                    time.sleep(max(0.14, float(network_delay_sec)))
+                    time.sleep(max(0.20, float(network_delay_sec)))
                     # Advance cursor cleanly onto next empty anchor header
-                    _send_vk_chord([0x28])  # DOWN into row 1 col 0
-                    time.sleep(0.02)
-                    cur_y = 1
-                    steps_down = max(1, (net_max_y + 1 - cur_y) // 2)
-                    for _ in range(steps_down):
-                        _send_vk_chord([0x28])
-                        time.sleep(0.012)
+                    if idx < len(prepared) - 1:
+                        _send_vk_chord([0x28])  # DOWN into row 1 col 0
+                        time.sleep(0.025)
+                        cur_y = 1
+                        steps_down = max(1, (net_max_y + 1 - cur_y) // 2)
+                        for _ in range(steps_down):
+                            _send_vk_chord([0x28])
+                            time.sleep(0.018)
+                        time.sleep(0.05)
                     stream_trace.append(
                         {
                             "index": idx + 1,

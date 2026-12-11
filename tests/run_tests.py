@@ -499,6 +499,13 @@ def test_clipboard_codecs_and_inplace_patcher(tmp_root: Path) -> None:
     assert any("CALL_FC clampPercent" in t for t in texts)
     tonr_clip = next(n for n in decoded_ld["nodes"] if "TONR K300" in n["text"])
     assert tonr_clip["width"] == 4, f"Expected timer width=4 to avoid stray WIRE_H, got {tonr_clip['width']}"
+    axis_fb_clip = decode_ld_clipboard(
+        encode_ld_clipboard(
+            [network("轴块宽度校验", [rung([contact("TRUE")], [fb_call("axisControl", "EcatAxis[0]", inputs=[("axisRef", "Axis_0")], inouts=[("axis", "axisData[0]")])])])]
+        )
+    )
+    axis_fb_node = next(n for n in axis_fb_clip["nodes"] if n["kind"] == 15)
+    assert axis_fb_node["width"] == 4, f"Expected axisControl (outs=0) width=4 to avoid stray WIRE_H, got {axis_fb_node['width']}"
 
     # 2. H530 UDV Clip Format roundtrip & forbidden delimiter rejection
     udv_blob, tsv = encode_gvt_clipboard(
