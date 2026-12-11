@@ -943,8 +943,8 @@ def live_paste_ladder(
     maximize: bool = True,
     stream_networks: bool = False,
     stream_elements: bool = False,
-    network_delay_sec: float = 0.055,
-    element_delay_sec: float = 0.032,
+    network_delay_sec: float = 0.11,
+    element_delay_sec: float = 0.065,
     save_after: bool = False,
     title_contains: str = "",
     trigger_compile: bool = False,
@@ -998,13 +998,13 @@ def live_paste_ladder(
                     # Preserve exact parallel branch topology atomically
                     _put_clipboard_items([(fmt_ld, full_clip, max(8192, len(full_clip) + 128))])
                     _send_vk_chord([0x11, ord("V")])
-                    _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.045, float(network_delay_sec)))
+                    _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.09, float(network_delay_sec)))
                     # Advance cursor cleanly onto next empty anchor header in ONE batched SendInput
                     if idx < len(prepared) - 1:
                         cur_y = 1
                         steps_down = 1 + max(1, (net_max_y + 1 - cur_y) // 2)
                         _send_vk_sequence([(0x28, steps_down)])
-                        _sync_ui_fence(main_hwnd, pre_wait_sec=0.016)
+                        _sync_ui_fence(main_hwnd, pre_wait_sec=0.032)
                     stream_trace.append(
                         {
                             "index": idx + 1,
@@ -1019,11 +1019,11 @@ def live_paste_ladder(
                 # 1. Pre-allocate empty network frame with exact title & row height above Empty Anchor 1
                 _put_clipboard_items([(fmt_ld, hdr_clip, 8192)])
                 _send_vk_chord([0x11, ord("V")])
-                _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.045, float(element_delay_sec) * 1.4))
+                _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.09, float(element_delay_sec) * 1.4))
 
                 # 2. Step DOWN once from selected network header into (x=0, y=1)
                 _send_vk_sequence([(0x28, 1)])  # VK_DOWN
-                _sync_ui_fence(main_hwnd, pre_wait_sec=0.014, passes=1)
+                _sync_ui_fence(main_hwnd, pre_wait_sec=0.028, passes=1)
 
                 # 3. Rapidly paste every single element left-to-right, top-to-bottom!
                 cur_x, cur_y = 0, 1
@@ -1051,12 +1051,12 @@ def live_paste_ladder(
                         nav_seq.append((0x27, right_steps))  # VK_RIGHT
                     if nav_seq:
                         _send_vk_sequence(nav_seq)
-                        _sync_ui_fence(main_hwnd, pre_wait_sec=0.012, passes=1)
+                        _sync_ui_fence(main_hwnd, pre_wait_sec=0.024, passes=1)
                     _put_clipboard_items([(fmt_ld, e_clip, max(8192, len(e_clip) + 128))])
                     _send_vk_chord([0x11, ord("V")])
                     prev_elem_w = max(1, int(e["w"]))
                     is_heavy = int(e["kind"]) in (14, 15, 16)
-                    wait_s = max(0.055, float(element_delay_sec) * 1.6) if is_heavy else max(0.028, float(element_delay_sec))
+                    wait_s = max(0.11, float(element_delay_sec) * 1.6) if is_heavy else max(0.06, float(element_delay_sec))
                     _sync_ui_fence(main_hwnd, pre_wait_sec=wait_s)
 
                 # 4. Return to col 0 and step straight onto Empty Anchor 1 header (y = net_max_y + 1) in ONE batch
@@ -1067,7 +1067,7 @@ def live_paste_ladder(
                     down_to_next = max(1, (net_max_y + 1 - cur_y) // 2)
                     end_seq.append((0x28, down_to_next))  # VK_DOWN
                     _send_vk_sequence(end_seq)
-                    _sync_ui_fence(main_hwnd, pre_wait_sec=0.018)
+                    _sync_ui_fence(main_hwnd, pre_wait_sec=0.036)
 
                 stream_trace.append(
                     {
@@ -1105,7 +1105,7 @@ def live_paste_ladder(
                 click_xy = _select_next_anchor_header(view_rect, first_network=(idx == 0))
                 _put_clipboard_items([(fmt_ld, net_payload, max(8192, len(net_payload) + 128))])
                 _send_vk_chord([0x11, ord("V")])  # Ctrl+V
-                _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.05, float(network_delay_sec)))
+                _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.10, float(network_delay_sec)))
                 stream_trace.append(
                     {
                         "index": idx + 1,
