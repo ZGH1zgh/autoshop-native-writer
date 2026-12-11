@@ -1,0 +1,18 @@
+AutoShop
+	2
+PROG
+ROOT
+	FILE	MAIN.LD
+	FILE	SBR_001.LD
+	FILE	INT_001.LD
+VAR
+ROOT
+	STRUROOT	结构体
+	ENUMROOT	枚举
+	FILE	VarList.gdt
+	FILE	功能块实例.fbi
+	FILE	变量表.gvt
+FB
+ROOT
+FC
+ROOT

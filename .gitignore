@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Generated outputs & AutoShop temporary artifacts
+out/
+work/
+Temp/
+Compile/
+Simulator/
+OnlineVersion/
+InteractiveFile/
+*.hcpBAK
+*.datBAK
+*.tmp
+*.log
+*.prg
+*.idx
+*.crs
+*.am
+*.vi
+*.foid
+*.ab
+steps.dat
+STsteps.dat
+FBInstStep.dat
+VarNameAndAddr.csv
+webserver.bin
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

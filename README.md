@@ -1,0 +1,143 @@
+# autoshop-native-writer
+
+面向汇川（Inovance）小型 PLC（`Easy521-0808TN` / `H5U` 系列）与 **AutoShop V4.12.0.3** 的原生二进制工程读写、代码生成、模板复用与静态质检工具包。
+
+> **纯 Python 标准库实现，零第三方依赖。** 支持直接生成可在 AutoShop V4.12 中打开、`F7` 全部编译及本地离线仿真的原生 `.hcp` / `.hcpp` / `.LD` / `.FB` / `.FC` / `.gvt` / `.stru` / `.fbi` / `folder.txt` 工程文件。
+
+---
+
+## 核心特性
+
+1. **完整原生二进制写入能力（`autoshop_writer`）**：
+   - **梯形图（`.LD`）**：支持常开/常闭/上升沿/下降沿触点、比较指令、普通指令、串并联分支（`rungs` / `prefix` / `alternatives` / `bypass` / `suffix` / `group` / `sections`）、标准定时器块（`TON` / `TOF` / `TONR`）以及图形化 `CALL_FB` / `CALL_FC` 调用，内置列宽防截断检查（`audit_net_widths`）。
+   - **全局变量表（`.gvt`）**：支持标量、结构体、基础数组、结构体数组、掉电保持（`RETAIN`）及带逐点中文注释的结构体展开初值，并在写入时拦截 AutoShop 禁忌半角分隔符（`()`、`[]`、`,`、`:=`）。
+   - **结构体（`.stru`）**：支持标准 8 点 IO 状态结构体及任意自定义结构体。
+   - **原生功能块（`.FB`）与函数（`.FC`）**：支持零修改复用模板标准块（附 SHA-256 校验），也支持从零生成自定义 `.FB` / `.FC`（变量声明区 + 内部梯形图）及 `功能块实例.fbi`。
+   - **工程树、元数据与归档容器**：自动维护 `folder.txt`（UTF-8 + CRLF，支持中文分级目录）、`.hcp` XML 加解密登记（自动分配 `file id`、`POUID`、`MaxFileID`、`MaxSubID`）及 `.hcpp` 容器同步重建与 `byte-identical` 逐字节往返校验。
+2. **随仓自带两套验证模板（`templates/`）**：
+   - `templates/easy521-standard-plc/`：Easy521-0808TN 标准小型 PLC 工程模板（81 个干净源文件 + 原厂 `PLC.hcpp`，包含 `axisControl.FB`、`collectAxisAlarm.FB`、`singleValveCylinder.FB`、`doubleValveCylinder.FB`、`mapDigitalInputGroup.FB`、`mapDigitalOutputGroup.FB`、`productionStatistics.FB`、`signalTower.FC` 与 6 个标准结构体）。
+   - `templates/reference/`：从零生成工程所需的空白原生底座（`blank-easy521/`、`blank-easy521-seed.hcpp`、`io-records/`、`fb-format/`、`gl20-input-format.data`）。
+3. **原生二进制静态质检（`autoshop_writer.auditor` / `tools/audit_project.py`）**：
+   - 三态退出码（`0` 通过 / `1` 检出高危违规 / `2` 解析失败），检查 `.hcp` 解码、`.hcpp` 完整性与同步、`.gvt`/`.stru`/`.LD` 注释完整率与禁忌符、物理点 `X/Y` 隔离、双 `OUT` 线圈写冲突、`MPS/MPP` 平衡、浮点精确相等告警等。
+
+---
+
+## 目录结构
+
+```text
+autoshop-native-writer/
+├── autoshop_writer/                  # 独立 Python 包（仅依赖标准库）
+│   ├── __init__.py                   # 统一导出高阶 API 与底层模块
+│   ├── project_writer.py             # 高阶编排器 AutoShopProjectBuilder 与记录构建器
+│   ├── native_ld.py                  # .LD / .FB 变量编解码与梯形图布局引擎
+│   ├── native_helpers.py             # 原生读回、.hcp 加解密、图形 FB/FC 调用
+│   ├── hcpptool.py                   # .hcpp 归档读写、解包、roundtrip 校验
+│   ├── ldtool.py / ldstruct.py       # .LD 概要与版式结构比对工具
+│   └── auditor.py                    # 原生二进制静态质检模块
+├── tools/
+│   ├── buildEasy521Io.py             # Easy521 本体与 GL20 扩展 IO 样例生成器
+│   ├── audit_project.py              # CLI 静态质检入口
+│   └── sync_hcpp.py                  # CLI .hcpp 同步与逐字节校验工具
+├── templates/
+│   ├── easy521-standard-plc/         # 标准小型 PLC 模板工程（含 7 FB + 1 FC + 6 STRU）
+│   └── reference/                    # 空白底座、.hcpp 种子与原生格式参考样件
+├── examples/
+│   ├── 01_build_io_demo.py           # 生成本体 8入8出 与 扩展 16入8出 IO 样例
+│   └── 02_build_custom_fb_fc_project.py # 综合演示：标准块复用 + 自定义 STRU/FB/FC/GVT/LD
+├── docs/
+│   ├── 快速开始.md
+│   ├── 原生文件格式与写入顺序.md
+│   ├── 功能块与实例复现指南.md
+│   └── AutoShop实操避坑与故障恢复.md
+└── tests/
+    └── run_tests.py                  # 全自动隔离回归测试
+```
+
+---
+
+## 快速上手
+
+### 环境要求
+
+- **生成与质检**：Python 3.9+（仅用标准库，跨平台可运行）
+- **编译与离线仿真**：Windows + AutoShop V4.12.0.3（含本地仿真组件）
+
+### 1. 运行回归自测（验证环境与全部模板）
+
+```powershell
+python -X utf8 tests/run_tests.py
+```
+
+### 2. 运行写入示例
+
+```powershell
+# 生成基础本体 IO 与 GL20 扩展 IO 样例（默认输出至临时目录）
+python -X utf8 examples/01_build_io_demo.py
+
+# 使用高阶 API 生成含标准块复用 + 自定义 FB/FC/STRU/GVT/分级目录 的完整工程
+python -X utf8 examples/02_build_custom_fb_fc_project.py --output ./out/demo_project
+```
+
+### 3. 对生成的工程运行静态质检与归档同步
+
+```powershell
+# 原生二进制静态质检（加 --strict-hcpp 严格校验 .hcpp 同步）
+python -X utf8 tools/audit_project.py ./out/demo_project --strict-hcpp
+
+# 在 AutoShop 保存或外部微调后，按磁盘文件同步重建 .hcpp 并校验 byte-identical
+python -X utf8 tools/sync_hcpp.py ./out/demo_project
+```
+
+### 4. 在 Python 代码中调用高阶写入 API
+
+```python
+from autoshop_writer import (
+    AutoShopProjectBuilder,
+    DataType,
+    coil,
+    contact,
+    fb_call,
+    instruction,
+    network,
+    rung,
+    scalar_var,
+)
+
+builder = AutoShopProjectBuilder(
+    "./out/my_plc",
+    "myPlcProject",
+    description="使用 autoshop-native-writer 生成的 Easy521 工程",
+)
+builder.copy_standard_fb("mapDigitalInputGroup")
+builder.add_gvt(
+    "HmiControl",
+    [
+        scalar_var(DataType.BOOL, "startCmd", "OFF", "启动命令"),
+        scalar_var(DataType.REAL, "targetPos", "100.0", "目标位置 mm", retain=True),
+    ],
+    folder="HMI",
+)
+builder.set_main([
+    network("示例网络", [rung([contact("startCmd")], [instruction("SET M0")])]),
+])
+summary = builder.build(sync_archive=True, verify=True)
+print(summary)
+```
+
+---
+
+## 文档索引
+
+- [快速开始](docs/快速开始.md)
+- [原生文件格式与写入顺序](docs/原生文件格式与写入顺序.md)
+- [功能块与实例复现指南](docs/功能块与实例复现指南.md)
+- [AutoShop 实操避坑与故障恢复](docs/AutoShop实操避坑与故障恢复.md)
+
+## 使用边界与声明
+
+- 已实测基线为 **AutoShop V4.12.0.3** + **Easy521-0808TN**（`GCMModal=H6UA8`）。切换其他控制器型号或软件大版本时，请先在独立副本上通过 `F7` 全部编译与离线仿真验证。
+- 静态质检与文件回读通过**不替代** AutoShop 实编（`F7`）、逐拍逻辑审核与现场安全验收。操作前务必先关闭目标工程，避免覆盖磁盘改动；测试期间请勿连接或下载到未确认的实机 PLC。
+
+## License
+
+MIT License

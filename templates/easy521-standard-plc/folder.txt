@@ -1,0 +1,52 @@
+AutoShop
+	2
+PROG
+ROOT
+	FILE	MAIN.LD
+	FOLDER	报警
+		FILE	SBR_002OLLECTALARMS.LD
+	FOLDER	初始化
+		FILE	SBR_000_nitialize.LD
+	FOLDER	输出刷新
+		FILE	SBR_OUTPUTMAPPING.LD
+	FOLDER	输入采集
+		FILE	SBR_001INPUTMAPPING.LD
+	FOLDER	伺服控制
+		FILE	SBR_010_EcatAxisCall.LD
+		FILE	SBR_011_Ecat_0.LD
+	FOLDER	整机复位
+		FILE	SBR_resetMachine.LD
+VAR
+ROOT
+	STRUROOT	结构体
+		FILE	axisData.stru
+		FILE	cylinderSettings.stru
+		FILE	inputGroupStatus.stru
+		FILE	outputGroupStatus.stru
+		FILE	axisCtrl.stru
+		FILE	axisParam.stru
+	ENUMROOT	枚举
+	FILE	VarList.gdt
+	FILE	功能块实例.fbi
+	FOLDER	轴控制
+		FILE	Axis.gvt
+	FOLDER	触摸屏
+		FILE	Alarm.gvt
+		FILE	HMI.gvt
+	FOLDER	工艺控制
+		FILE	process.gvt
+	FOLDER	IO
+		FILE	inputs.gvt
+		FILE	outputs.gvt
+FB
+ROOT
+	FILE	axisControl.FB
+	FILE	collectAxisAlarm.FB
+	FILE	doubleValveCylinder.FB
+	FILE	mapDigitalInputGroup.FB
+	FILE	mapDigitalOutputGroup.FB
+	FILE	productionStatistics.FB
+	FILE	singleValveCylinder.FB
+FC
+ROOT
+	FILE	signalTower.FC
