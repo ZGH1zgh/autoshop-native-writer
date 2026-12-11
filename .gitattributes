@@ -1,0 +1,36 @@
+# Preserve exact bytes for AutoShop native binary formats
+*.hcp binary
+*.hcpp binary
+*.LD binary
+*.ld binary
+*.FB binary
+*.fb binary
+*.FC binary
+*.fc binary
+*.gvt binary
+*.eIPgvt binary
+*.ecgvt binary
+*.stru binary
+*.fbi binary
+*.fci binary
+*.dat binary
+*.data binary
+*.sdt binary
+*.flib binary
+*.libtemp binary
+*.svt binary
+*.gdt binary
+*.gdtx binary
+*.esi binary
+*.qmt binary
+*.mon binary
+*.tr binary
+*.vid binary
+
+# AutoShop folder.txt requires CRLF line endings
+folder.txt text eol=crlf
+
+# Python & Markdown source files
+*.py text eol=lf
+*.md text eol=lf
+*.xml text eol=crlf
