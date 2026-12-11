@@ -506,6 +506,19 @@ def test_clipboard_codecs_and_inplace_patcher(tmp_root: Path) -> None:
     )
     axis_fb_node = next(n for n in axis_fb_clip["nodes"] if n["kind"] == 15)
     assert axis_fb_node["width"] == 4, f"Expected axisControl (outs=0) width=4 to avoid stray WIRE_H, got {axis_fb_node['width']}"
+    cmp_clip = decode_ld_clipboard(
+        encode_ld_clipboard(
+            [
+                network(
+                    "长操作数比较指令防重叠校验",
+                    [rung([compare_contact("FLDD<= axisParam[0].accelerationPercent E0.0")], [instruction("DEMOV E5.0 axisParam[0].accelerationPercent")])],
+                )
+            ]
+        )
+    )
+    cmp_node = next(n for n in cmp_clip["nodes"] if n["kind"] == 10)
+    mov_node = next(n for n in cmp_clip["nodes"] if n["kind"] == 5)
+    assert cmp_node["width"] == 4 and mov_node["x"] == 4 and mov_node["width"] == 4, (cmp_node, mov_node)
 
     # 2. H530 UDV Clip Format roundtrip & forbidden delimiter rejection
     udv_blob, tsv = encode_gvt_clipboard(

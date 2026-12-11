@@ -65,12 +65,14 @@ def build_ld(header,networks,*,native_layout=False):
   rungs=net.get('rungs',[{'conditions':net.get('parts',[])[:-1],'actions':net.get('parts',[])[-1:]}])
   def width(part):
    k=part.get('kind',0);words=part['text'].split()
+   cells=lambda word:1 if len(word)<=13 else 2
    if native_layout:
-    if k in (0,1,2,3,6,7):return 1
-    if k in (5,10):return len(words)
+    if k in (0,1,2,3,6):return cells(part['text'])
+    if k==7:return 1
+    if k in (5,10):return 1+sum(cells(word) for word in words[1:])
    if part['text'] in nativeWidths:return nativeWidths[part['text']]
-   cells=lambda word:max(1,min(2,math.ceil(len(word)/14)))
-   if k in (0,1,6):return cells(part['text'])
+   if k in (0,1,2,3,6):return cells(part['text'])
+   if k==7:return 1
    if k in (5,10):return 1+sum(cells(word) for word in words[1:])
    return part.get('width',1)
   def branch_mark(index):
