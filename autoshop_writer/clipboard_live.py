@@ -244,6 +244,29 @@ def decode_gvt_clipboard(data: bytes) -> list[list[str]]:
     return out
 
 
+def export_gvt_csv(
+    variables: list[dict[str, Any] | tuple[Any, ...]],
+    output_path: Path | str,
+    *,
+    check_comment: bool = True,
+) -> Path:
+    """Export variables to AutoShop V4.12 native GBK CSV format for '全局变量表 -> 右键 -> 导入(M)'."""
+    if not variables:
+        raise ValueError("variables must not be empty")
+    rows = [_normalize_gvt_row(v, check_comment=check_comment) for v in variables]
+    lines = ["序号,变量名,数据类型,隐藏初始值,初始值,掉电保持,网络公开,注释,软元件地址,"]
+    for idx, r in enumerate(rows, start=1):
+        # r = [name, dtype, init, init, retain, scope, comment, address, ...]
+        name, dtype, init_val, _init2, retain, scope, comment, address = r[:8]
+        # AutoShop native CSV is comma-delimited GBK without quotes; sanitize commas in comment
+        safe_comment = comment.replace(",", "，").replace("\r", " ").replace("\n", " ")
+        lines.append(f"{idx},{name},{dtype},,{init_val},{retain},{scope},{safe_comment},{address},")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(("\r\n".join(lines) + "\r\n").encode("gbk"))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Windows Win32 clipboard & safe AutoShop Mode 2 auto-paste helpers
 # ---------------------------------------------------------------------------
@@ -536,18 +559,337 @@ def _select_target_autoshop(title_contains: str = "") -> dict[str, Any]:
     return win
 
 
+def _ensure_dpi_aware() -> None:
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _find_active_mdi_view_rect(main_hwnd: int) -> tuple[int, int, int, int]:
+    """Return physical screen rect (L, T, R, B) of AutoShop's active MDI ladder editor view."""
+    from ctypes import wintypes
+
+    _ensure_dpi_aware()
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumChildWindows.restype = wintypes.BOOL
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+
+    mdi_client = 0
+
+    def find_mdi(ch, _):
+        nonlocal mdi_client
+        buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(ch, buf, 128)
+        if buf.value == "MDIClient":
+            mdi_client = int(ch)
+            return False
+        return True
+
+    user32.EnumChildWindows(main_hwnd, WNDENUMPROC(find_mdi), 0)
+    if not mdi_client:
+        raise RuntimeError("Could not find AutoShop MDIClient workspace window")
+
+    # Topmost visible MDI child is the active tab
+    active_child = user32.GetWindow(mdi_client, 5)  # GW_CHILD
+    while active_child and not user32.IsWindowVisible(active_child):
+        active_child = user32.GetWindow(active_child, 2)  # GW_HWNDNEXT
+    target_view = int(active_child or mdi_client)
+
+    # Prefer the inner AfxFrameOrView client pane
+    inner_view = 0
+
+    def find_view(ch, _):
+        nonlocal inner_view
+        if not user32.IsWindowVisible(ch):
+            return True
+        buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(ch, buf, 128)
+        if "AfxFrameOrView" in buf.value:
+            inner_view = int(ch)
+            return False
+        return True
+
+    if active_child:
+        user32.EnumChildWindows(active_child, WNDENUMPROC(find_view), 0)
+    if inner_view:
+        target_view = inner_view
+
+    rc = wintypes.RECT()
+    user32.GetWindowRect(target_view, ctypes.byref(rc))
+    return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+
+
+def _scan_vertical_strip_rgb(screen_x: int, top_y: int, bottom_y: int) -> list[tuple[int, int, int]]:
+    """Capture a 1px-wide vertical RGB strip directly from screen DC in <0.5ms (pure Win32 GDI)."""
+    height = bottom_y - top_y
+    if height <= 0:
+        return []
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    user32.GetDC.argtypes = [ctypes.c_void_p]
+    user32.GetDC.restype = ctypes.c_void_p
+    user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.ReleaseDC.restype = ctypes.c_int
+    gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+    gdi32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+    gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gdi32.SelectObject.restype = ctypes.c_void_p
+    gdi32.BitBlt.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+    ]
+    gdi32.BitBlt.restype = ctypes.c_int
+    gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+    gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", ctypes.c_uint), ("biWidth", ctypes.c_int), ("biHeight", ctypes.c_int),
+            ("biPlanes", ctypes.c_ushort), ("biBitCount", ctypes.c_ushort), ("biCompression", ctypes.c_uint),
+            ("biSizeImage", ctypes.c_uint), ("biXPelsPerMeter", ctypes.c_int), ("biYPelsPerMeter", ctypes.c_int),
+            ("biClrUsed", ctypes.c_uint), ("biClrImportant", ctypes.c_uint),
+        ]
+
+    gdi32.GetDIBits.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint,
+        ctypes.c_void_p, ctypes.POINTER(BITMAPINFOHEADER), ctypes.c_uint,
+    ]
+    gdi32.GetDIBits.restype = ctypes.c_int
+
+    hdc_scr = user32.GetDC(None)
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_scr)
+    hbmp = gdi32.CreateCompatibleBitmap(hdc_scr, 1, height)
+    old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+    try:
+        gdi32.BitBlt(hdc_mem, 0, 0, 1, height, hdc_scr, screen_x, top_y, 0x00CC0020)  # SRCCOPY
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = 1
+        bmi.biHeight = -height  # top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+        buf = (ctypes.c_ubyte * (height * 4))()
+        gdi32.GetDIBits(hdc_mem, hbmp, 0, height, buf, ctypes.byref(bmi), 0)
+        raw = bytes(buf)
+        return [(raw[i + 2], raw[i + 1], raw[i]) for i in range(0, len(raw), 4)]
+    finally:
+        gdi32.SelectObject(hdc_mem, old_obj)
+        gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(None, hdc_scr)
+
+
+def _mouse_click_screen(screen_x: int, screen_y: int) -> None:
+    _ensure_dpi_aware()
+    user32 = ctypes.windll.user32
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.SetCursorPos(int(screen_x), int(screen_y))
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", ctypes.c_long), ("dy", ctypes.c_long), ("mouseData", ctypes.c_uint),
+            ("dwFlags", ctypes.c_uint), ("time", ctypes.c_uint), ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _IU(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("_pad", ctypes.c_byte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_uint), ("union", _IU)]
+
+    down = INPUT(type=0)
+    down.union.mi = MOUSEINPUT(dwFlags=0x0002)  # MOUSEEVENTF_LEFTDOWN
+    up = INPUT(type=0)
+    up.union.mi = MOUSEINPUT(dwFlags=0x0004)  # MOUSEEVENTF_LEFTUP
+    arr = (INPUT * 2)(down, up)
+    user32.SendInput(2, arr, ctypes.sizeof(INPUT))
+
+
+def _mouse_wheel_screen(screen_x: int, screen_y: int, delta: int) -> None:
+    _ensure_dpi_aware()
+    user32 = ctypes.windll.user32
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.SetCursorPos(int(screen_x), int(screen_y))
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", ctypes.c_long), ("dy", ctypes.c_long), ("mouseData", ctypes.c_uint),
+            ("dwFlags", ctypes.c_uint), ("time", ctypes.c_uint), ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _IU(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("_pad", ctypes.c_byte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_uint), ("union", _IU)]
+
+    ev = INPUT(type=0)
+    ev.union.mi = MOUSEINPUT(mouseData=delta & 0xFFFFFFFF, dwFlags=0x0800)  # MOUSEEVENTF_WHEEL
+    arr = (INPUT * 1)(ev)
+    user32.SendInput(1, arr, ctypes.sizeof(INPUT))
+
+
+def _find_header_bands(pixels: list[tuple[int, int, int]], top_y: int, min_height: int = 16) -> list[tuple[int, int]]:
+    """Detect green network header bands RGB(220,230,230) in a vertical strip."""
+    bands: list[tuple[int, int]] = []
+    start: int | None = None
+    for idx, (r, g, b) in enumerate(pixels):
+        is_hdr = abs(r - 220) <= 12 and abs(g - 230) <= 12 and abs(b - 230) <= 12
+        if is_hdr and start is None:
+            start = idx
+        elif not is_hdr and start is not None:
+            if idx - start >= min_height:
+                bands.append((top_y + start, top_y + idx - 1))
+            start = None
+    if start is not None and len(pixels) - start >= min_height:
+        bands.append((top_y + start, top_y + len(pixels) - 1))
+    return bands
+
+
+def _find_selected_bottom_y(pixels: list[tuple[int, int, int]], top_y: int, scan_bot: int) -> int | None:
+    """Return bottom screen Y of the currently selected network (blue fill RGB(230,245,255) + blue border)."""
+    last_border = None
+    last_fill = None
+    for idx, (r, g, b) in enumerate(pixels):
+        if b >= 170 and r <= 30 and g <= 30:
+            if idx >= 4:
+                pr, pg, pb = pixels[idx - 3]
+                if (pb - pr) >= 15 and pb >= 235 and pg >= 230:
+                    last_border = top_y + idx
+        elif (b - r) >= 15 and b >= 235 and g >= 230:
+            last_fill = top_y + idx
+    if last_border is not None:
+        return last_border
+    if last_fill is not None:
+        # If pale-blue selection fill ended cleanly above the bottom of the viewport, use it directly
+        if last_fill < scan_bot - 12:
+            return last_fill
+        return -1  # selected body extends past viewport bottom
+    return None
+
+
+def _select_next_anchor_header(
+    view_rect: tuple[int, int, int, int],
+    *,
+    first_network: bool,
+    max_scrolls: int = 36,
+) -> tuple[int, int]:
+    """Locate and click the exact next green network header bar (strictly below the selected network)."""
+    left, top, right, bottom = view_rect
+    scan_x = left + int((right - left) * 0.72)
+    scan_top = top + 6
+    scan_bot = bottom - 48  # stay cleanly above horizontal scrollbar
+
+    if first_network:
+        _mouse_click_screen(scan_x, scan_top + 20)
+        _send_vk_chord([0x11, 0x24])  # Ctrl+Home -> jump to 网络1
+        time.sleep(0.08)
+        pixels = _scan_vertical_strip_rgb(scan_x, scan_top, scan_bot)
+        bands = _find_header_bands(pixels, scan_top)
+        if not bands:
+            raise RuntimeError("No network header bar found in AutoShop ladder canvas after Ctrl+Home.")
+        mid_y = (bands[0][0] + bands[0][1]) // 2
+        _mouse_click_screen(scan_x, mid_y)
+        time.sleep(0.05)
+        return (scan_x, mid_y)
+
+    mid_x = scan_x
+    mid_y_view = (scan_top + scan_bot) // 2
+    for _ in range(max_scrolls):
+        pixels = _scan_vertical_strip_rgb(scan_x, scan_top, scan_bot)
+        sel_bot = _find_selected_bottom_y(pixels, scan_top, scan_bot)
+        if sel_bot is not None and sel_bot > 0:
+            bands = _find_header_bands(pixels, scan_top)
+            for b_top, b_bot in bands:
+                if b_top > sel_bot and b_bot <= scan_bot - 4:
+                    click_y = (b_top + b_bot) // 2
+                    _mouse_click_screen(scan_x, click_y)
+                    time.sleep(0.05)
+                    return (scan_x, click_y)
+        # Scroll down gently (2 notches) so we never overshoot a tall FB network's bottom border
+        _mouse_wheel_screen(mid_x, mid_y_view, -240)
+        time.sleep(0.06)
+    raise RuntimeError(
+        "Could not locate the next trailing empty network header below the pasted network. "
+        "Ensure at least 1 empty network exists below the insertion point."
+    )
+
+
+def _encode_single_node_clip(node: dict, *, force_max_y: int | None = None) -> bytes:
+    """Encode a single AutoShop ladder node into 'LD Clip Format V3' (count=1)."""
+    h = bytes.fromhex(node["head"])
+    _ident, _k, _, x, y = struct.unpack_from("<IIHII", h, 0)
+    nh_h = struct.unpack_from("<I", bytes.fromhex(node["tail"]), 4)[0]
+    max_y = force_max_y if force_max_y is not None else (y + max(1, nh_h) - 1)
+    header = struct.pack("<IIIIH", y, max_y, x, x + max(1, node["type"]) - 1, 1)
+    return header + ld.encode_node(node)[4:] + b"\x00\x00"
+
+
+def _decompose_network_nodes(net: dict, *, system_axis: str = "Axis_0") -> tuple[dict, list[dict], int, bool]:
+    """Compile one network into (header_node, sorted_element_entries, net_max_y, has_branches)."""
+    ld_bytes = nh.build_single_ladder(ld, b"\x00" * 217, [net], system_axis=system_axis, native_layout=True)
+    nodes, _ = ld.read_ld(ld_bytes, 217)
+    hdr_node = None
+    elems: list[dict] = []
+    has_branches = False
+    for n in nodes:
+        h = bytes.fromhex(n["head"])
+        _ident, kind, _, x, y = struct.unpack_from("<IIHII", h, 0)
+        bmark = struct.unpack_from("<I", h, 28)[0]
+        nh_h = struct.unpack_from("<I", bytes.fromhex(n["tail"]), 4)[0]
+        if kind == 11:
+            hdr_node = n
+        else:
+            if kind == 8 or bmark:
+                has_branches = True
+            elems.append({"kind": kind, "x": x, "y": y, "w": n["type"], "h": nh_h, "node": n})
+    if hdr_node is None:
+        raise ValueError(f"Network {net.get('comment')!r} produced no header node")
+    elems.sort(key=lambda e: (e["y"], e["x"]))
+    net_max_y = max((e["y"] + max(1, e["h"]) - 1 for e in elems), default=2)
+    return hdr_node, elems, net_max_y, has_branches
+
+
 def live_paste_ladder(
     networks: list[dict],
     *,
     auto_paste: bool = True,
     maximize: bool = True,
+    stream_networks: bool = False,
+    stream_elements: bool = False,
+    network_delay_sec: float = 0.22,
+    element_delay_sec: float = 0.11,
+    save_after: bool = False,
     title_contains: str = "",
     trigger_compile: bool = False,
     restore_clipboard: bool = True,
     system_axis: str = "Axis_0",
     max_cond_w: int = 18,
 ) -> dict[str, Any]:
-    """Encode ladder networks into 'LD Clip Format V3' and (Mode 2 default) auto-paste into maximized AutoShop."""
+    """Encode ladder networks into 'LD Clip Format V3' and (Mode 2 default) auto-paste into maximized AutoShop.
+
+    Modes (with auto_paste=True):
+      - stream_elements=True: Contact-by-contact / block-by-block rapid cascade (Video #1 style),
+        pre-allocating each network frame above the trailing empty networks (preserving all >=6 empty
+        networks untouched, zero empty networks between programs, zero deleted networks).
+      - stream_networks=True: Network-by-network rapid cascade in strict top-to-bottom order.
+      - Default (both False): Single-shot batch Ctrl+V paste.
+    """
     payload = encode_ld_clipboard(networks, system_axis=system_axis, max_cond_w=max_cond_w)
     decoded = decode_ld_clipboard(payload)
     user32, _ = _win32_handles()
@@ -556,31 +898,186 @@ def live_paste_ladder(
     target_win = _select_target_autoshop(title_contains) if auto_paste else None
     saved_text = snapshot_clipboard_text() if (auto_paste and restore_clipboard) else None
 
-    _put_clipboard_items([(fmt_ld, payload, max(8192, len(payload) + 128))])
     pasted = False
     compiled = False
+    saved = False
     restored = False
+    stream_trace: list[dict[str, Any]] = []
     try:
-        if auto_paste and target_win is not None:
-            chords = [[0x11, ord("V")]]  # Ctrl+V
+        if auto_paste and target_win is not None and stream_elements:
+            # Pre-decompose every network BEFORE touching UI for blazing wall-clock speed
+            prepared = []
+            for net in networks:
+                hdr_node, elems, net_max_y, has_branches = _decompose_network_nodes(net, system_axis=system_axis)
+                full_clip = encode_ld_clipboard([net], system_axis=system_axis, max_cond_w=max_cond_w)
+                hdr_clip = _encode_single_node_clip(hdr_node, force_max_y=net_max_y)
+                elem_clips = [(e, _encode_single_node_clip(e["node"])) for e in elems]
+                prepared.append((net, hdr_clip, elem_clips, net_max_y, has_branches, full_clip))
+
+            _activate_and_send_keys(target_win["hwnd"], [], maximize=maximize, settle_sec=0.04, final_wait_sec=0.06)
+            view_rect = _find_active_mdi_view_rect(target_win["hwnd"])
+            # Select 网络1 (first empty anchor) once via Ctrl+Home + header bar click
+            _select_next_anchor_header(view_rect, first_network=True)
+
+            for idx, (net, hdr_clip, elem_clips, net_max_y, has_branches, full_clip) in enumerate(prepared):
+                t0 = time.perf_counter()
+                if has_branches or not elem_clips:
+                    # Preserve exact parallel branch topology atomically
+                    _put_clipboard_items([(fmt_ld, full_clip, max(8192, len(full_clip) + 128))])
+                    _send_vk_chord([0x11, ord("V")])
+                    time.sleep(max(0.14, float(network_delay_sec)))
+                    # Advance cursor cleanly onto next empty anchor header
+                    _send_vk_chord([0x28])  # DOWN into row 1 col 0
+                    time.sleep(0.02)
+                    cur_y = 1
+                    steps_down = max(1, (net_max_y + 1 - cur_y) // 2)
+                    for _ in range(steps_down):
+                        _send_vk_chord([0x28])
+                        time.sleep(0.012)
+                    stream_trace.append(
+                        {
+                            "index": idx + 1,
+                            "comment": net.get("comment", ""),
+                            "mode": "whole_network_branch",
+                            "elements": len(elem_clips),
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                        }
+                    )
+                    continue
+
+                # 1. Pre-allocate empty network frame with exact title & row height above Empty Anchor 1
+                _put_clipboard_items([(fmt_ld, hdr_clip, 8192)])
+                _send_vk_chord([0x11, ord("V")])
+                time.sleep(max(0.18, float(element_delay_sec) * 1.6))
+
+                # 2. Step DOWN once from selected network header into (x=0, y=1)
+                _send_vk_chord([0x28])  # VK_DOWN
+                time.sleep(0.035)
+
+                # 3. Rapidly paste every single element left-to-right, top-to-bottom!
+                cur_x, cur_y = 0, 1
+                col_steps_from_zero = 0
+                prev_elem_w = 1
+                for e, e_clip in elem_clips:
+                    if e["y"] > cur_y:
+                        for _ in range(col_steps_from_zero):
+                            _send_vk_chord([0x25])  # VK_LEFT
+                            time.sleep(0.015)
+                        cur_x = 0
+                        col_steps_from_zero = 0
+                        prev_elem_w = 1
+                        down_steps = (e["y"] - cur_y) // 2
+                        for _ in range(down_steps):
+                            _send_vk_chord([0x28])  # VK_DOWN (2 rows per step at col 0)
+                            time.sleep(0.018)
+                        cur_y = e["y"]
+                    while cur_x < e["x"]:
+                        _send_vk_chord([0x27])  # VK_RIGHT
+                        cur_x += prev_elem_w
+                        prev_elem_w = 1
+                        col_steps_from_zero += 1
+                        time.sleep(0.015)
+                    time.sleep(0.015)
+                    _put_clipboard_items([(fmt_ld, e_clip, max(8192, len(e_clip) + 128))])
+                    _send_vk_chord([0x11, ord("V")])
+                    prev_elem_w = max(1, int(e["w"]))
+                    is_heavy = int(e["kind"]) in (14, 15, 16)
+                    time.sleep(max(0.18, float(element_delay_sec) * 1.6) if is_heavy else max(0.095, float(element_delay_sec)))
+
+                # 4. Return to col 0 and step straight onto Empty Anchor 1 header (y = net_max_y + 1)
+                if idx < len(prepared) - 1:
+                    for _ in range(col_steps_from_zero):
+                        _send_vk_chord([0x25])  # VK_LEFT
+                        time.sleep(0.015)
+                    down_to_next = max(1, (net_max_y + 1 - cur_y) // 2)
+                    for _ in range(down_to_next):
+                        _send_vk_chord([0x28])  # VK_DOWN
+                        time.sleep(0.018)
+                    time.sleep(0.05)
+
+                stream_trace.append(
+                    {
+                        "index": idx + 1,
+                        "comment": net.get("comment", ""),
+                        "mode": "element_by_element",
+                        "elements": len(elem_clips),
+                        "net_max_y": net_max_y,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    }
+                )
+
+            if save_after:
+                _send_vk_chord([0x11, ord("S")])
+                time.sleep(0.15)
+                saved = True
             if trigger_compile:
-                chords.append([0x76])  # F7
-            _activate_and_send_keys(
-                target_win["hwnd"],
-                chords,
-                maximize=maximize,
-                settle_sec=0.18 if trigger_compile else 0.08,
-                final_wait_sec=0.12,
-            )
+                _send_vk_chord([0x76])  # F7
+                time.sleep(0.18)
+                compiled = True
             pasted = True
-            compiled = trigger_compile
+        elif auto_paste and target_win is not None and stream_networks:
+            # Pre-encode all individual networks BEFORE touching UI for minimum wall-clock latency
+            per_net_payloads = [
+                encode_ld_clipboard([net], system_axis=system_axis, max_cond_w=max_cond_w)
+                for net in networks
+            ]
+            # Activate & maximize once upfront
+            _activate_and_send_keys(target_win["hwnd"], [], maximize=maximize, settle_sec=0.05, final_wait_sec=0.08)
+            view_rect = _find_active_mdi_view_rect(target_win["hwnd"])
+
+            for idx, (net, net_payload) in enumerate(zip(networks, per_net_payloads)):
+                t0 = time.perf_counter()
+                click_xy = _select_next_anchor_header(view_rect, first_network=(idx == 0))
+                _put_clipboard_items([(fmt_ld, net_payload, max(8192, len(net_payload) + 128))])
+                _send_vk_chord([0x11, ord("V")])  # Ctrl+V
+                time.sleep(max(0.14, float(network_delay_sec)))
+                stream_trace.append(
+                    {
+                        "index": idx + 1,
+                        "comment": net.get("comment", ""),
+                        "bytes": len(net_payload),
+                        "anchor_click_xy": list(click_xy),
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    }
+                )
+
+            if save_after:
+                _send_vk_chord([0x11, ord("S")])  # Ctrl+S
+                time.sleep(0.15)
+                saved = True
+            if trigger_compile:
+                _send_vk_chord([0x76])  # F7
+                time.sleep(0.18)
+                compiled = True
+            pasted = True
+        else:
+            _put_clipboard_items([(fmt_ld, payload, max(8192, len(payload) + 128))])
+            if auto_paste and target_win is not None:
+                chords = [[0x11, ord("V")]]  # Ctrl+V
+                if save_after:
+                    chords.append([0x11, ord("S")])
+                if trigger_compile:
+                    chords.append([0x76])  # F7
+                _activate_and_send_keys(
+                    target_win["hwnd"],
+                    chords,
+                    maximize=maximize,
+                    settle_sec=0.18 if (trigger_compile or save_after) else 0.08,
+                    final_wait_sec=0.12,
+                )
+                pasted = True
+                saved = save_after
+                compiled = trigger_compile
     finally:
         if auto_paste and restore_clipboard:
             restore_clipboard_text(saved_text)
             restored = True
 
+    mode_name = "clipboard_only"
+    if auto_paste:
+        mode_name = "stream_elements" if stream_elements else ("stream_networks" if stream_networks else "auto_paste")
     return {
-        "mode": "auto_paste" if auto_paste else "clipboard_only",
+        "mode": mode_name,
         "maximized": maximize if auto_paste else False,
         "format": LD_CLIP_FORMAT_NAME,
         "bytes": len(payload),
@@ -589,8 +1086,192 @@ def live_paste_ladder(
         "bbox": decoded["bbox"],
         "target_window": target_win,
         "pasted": pasted,
+        "saved": saved,
         "triggered_compile": compiled,
         "clipboard_restored": restored,
+        "stream_trace": stream_trace,
+    }
+
+
+def _find_owned_dialog(owner_hwnd: int, *, cls_contains: str = "#32770", title_contains: str = "", timeout_sec: float = 4.0) -> int:
+    """Fast Win32 poller (10ms interval) for an AutoShop modal/popup window owned by owner_hwnd."""
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+    deadline = time.perf_counter() + timeout_sec
+    while time.perf_counter() < deadline:
+        found = 0
+
+        def cb(hw, _):
+            nonlocal found
+            if not user32.IsWindowVisible(hw):
+                return True
+            if int(user32.GetWindow(hw, 4) or 0) != owner_hwnd:  # GW_OWNER
+                return True
+            cbuf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hw, cbuf, 128)
+            if cls_contains and cls_contains not in cbuf.value:
+                return True
+            tbuf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hw, tbuf, 256)
+            if title_contains and title_contains not in tbuf.value:
+                return True
+            found = int(hw)
+            return False
+
+        user32.EnumWindows(WNDENUMPROC(cb), 0)
+        if found:
+            return found
+        time.sleep(0.015)
+    raise TimeoutError(f"Timed out waiting for AutoShop dialog (cls={cls_contains!r}, title={title_contains!r})")
+
+
+def _mouse_right_click_screen(screen_x: int, screen_y: int) -> None:
+    _ensure_dpi_aware()
+    user32 = ctypes.windll.user32
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.SetCursorPos(int(screen_x), int(screen_y))
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", ctypes.c_long), ("dy", ctypes.c_long), ("mouseData", ctypes.c_uint),
+            ("dwFlags", ctypes.c_uint), ("time", ctypes.c_uint), ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _IU(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("_pad", ctypes.c_byte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_uint), ("union", _IU)]
+
+    down = INPUT(type=0)
+    down.union.mi = MOUSEINPUT(dwFlags=0x0008)  # MOUSEEVENTF_RIGHTDOWN
+    up = INPUT(type=0)
+    up.union.mi = MOUSEINPUT(dwFlags=0x0010)  # MOUSEEVENTF_RIGHTUP
+    arr = (INPUT * 2)(down, up)
+    user32.SendInput(2, arr, ctypes.sizeof(INPUT))
+
+
+def import_gvt_csv_live(
+    variables: list[dict[str, Any] | tuple[Any, ...]] | None = None,
+    *,
+    csv_path: Path | str | None = None,
+    title_contains: str = "",
+    maximize: bool = True,
+    save_after: bool = True,
+    check_comment: bool = True,
+) -> dict[str, Any]:
+    """Import a GBK CSV into the currently open AutoShop GVT tab via native '右键 -> 导入(M)' in ~1 second."""
+    from ctypes import wintypes
+    import tempfile
+
+    t0 = time.perf_counter()
+    if csv_path is None:
+        if not variables:
+            raise ValueError("Provide either variables or csv_path")
+        tmp_csv = Path(tempfile.gettempdir()) / "autoshop_live_gvt_import.csv"
+        export_gvt_csv(variables, tmp_csv, check_comment=check_comment)
+        target_csv = tmp_csv
+    else:
+        target_csv = Path(csv_path).resolve()
+        if variables:
+            export_gvt_csv(variables, target_csv, check_comment=check_comment)
+        elif not target_csv.is_file():
+            raise FileNotFoundError(f"CSV file not found: {target_csv}")
+
+    target_win = _select_target_autoshop(title_contains)
+    main_hwnd = target_win["hwnd"]
+    _activate_and_send_keys(main_hwnd, [], maximize=maximize, settle_sec=0.04, final_wait_sec=0.05)
+
+    view_rect = _find_active_mdi_view_rect(main_hwnd)
+    left, top, right, bottom = view_rect
+    # Right-click Row 1/2 inside the GVT grid (cleanly below the column header bar)
+    _mouse_right_click_screen(left + 240, top + 115)
+
+    # Locate AutoShop's custom Afx popup menu and click '导入(M)' (ratio 0.665 down the menu)
+    menu_hwnd = _find_owned_dialog(main_hwnd, cls_contains="Afx:", timeout_sec=3.0)
+    user32 = ctypes.windll.user32
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetDlgItem.restype = wintypes.HWND
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+    mrc = wintypes.RECT()
+    user32.GetWindowRect(menu_hwnd, ctypes.byref(mrc))
+    import_x = (mrc.left + mrc.right) // 2
+    import_y = mrc.top + int((mrc.bottom - mrc.top) * 0.665)
+    _mouse_click_screen(import_x, import_y)
+
+    # 1. File Open dialog ('打开') -> set Edit text directly + click 打开(O) (id=1)
+    open_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="打开", timeout_sec=4.0)
+    edit_hwnd = 0
+
+    def find_edit(ch, _):
+        nonlocal edit_hwnd
+        buf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(ch, buf, 64)
+        if buf.value == "Edit":
+            edit_hwnd = int(ch)
+            return False
+        return True
+
+    user32.EnumChildWindows(open_dlg, WNDENUMPROC(find_edit), 0)
+    if not edit_hwnd:
+        raise RuntimeError("Could not locate filename Edit control in AutoShop Open dialog")
+    path_buf = ctypes.create_unicode_buffer(str(target_csv))
+    user32.SendMessageW(edit_hwnd, 0x000C, 0, ctypes.addressof(path_buf))  # WM_SETTEXT
+    btn_open = user32.GetDlgItem(open_dlg, 1)
+    user32.PostMessageW(btn_open, 0x00F5, 0, 0)  # BM_CLICK
+
+    # 2. Overwrite confirmation dialog ('AutoShop', Button id=6 '是(Y)')
+    confirm_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="AutoShop", timeout_sec=4.0)
+    btn_yes = user32.GetDlgItem(confirm_dlg, 6)
+    if btn_yes:
+        user32.PostMessageW(btn_yes, 0x00F5, 0, 0)  # BM_CLICK '是(Y)'
+        # Wait for confirm_dlg to close before polling success popup
+        for _ in range(100):
+            if not user32.IsWindowVisible(confirm_dlg):
+                break
+            time.sleep(0.015)
+
+    # 3. Completion popup ('导入数据成功！', Button id=2 '确定')
+    done_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="AutoShop", timeout_sec=5.0)
+    btn_ok = user32.GetDlgItem(done_dlg, 2) or user32.GetDlgItem(done_dlg, 1)
+    if btn_ok:
+        user32.PostMessageW(btn_ok, 0x00F5, 0, 0)
+        for _ in range(100):
+            if not user32.IsWindowVisible(done_dlg):
+                break
+            time.sleep(0.015)
+
+    if save_after:
+        time.sleep(0.05)
+        _send_vk_chord([0x11, ord("S")])
+        time.sleep(0.10)
+
+    return {
+        "mode": "native_csv_import",
+        "csv_path": str(target_csv),
+        "rows": len(variables) if variables else None,
+        "target_window": target_win,
+        "saved": save_after,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
 
 

@@ -518,6 +518,30 @@ def test_clipboard_codecs_and_inplace_patcher(tmp_root: Path) -> None:
     except ValueError:
         pass
 
+    # 2b. Native GBK CSV variable-table export + single-element clip decomposition
+    from autoshop_writer import export_gvt_csv
+    from autoshop_writer.clipboard_live import _decompose_network_nodes, _encode_single_node_clip
+
+    csv_out = tmp_root / "LogicFlags_export.csv"
+    export_gvt_csv(
+        [
+            {"name": "aiHotReal", "type": "REAL", "initial": "12.5", "retain": True, "comment": "热导浮点"},
+            ("aiHotFlag", "BOOL", "OFF", False, "热导标志"),
+        ],
+        csv_out,
+    )
+    csv_text = csv_out.read_bytes().decode("gbk")
+    assert csv_text.startswith("序号,变量名,数据类型,隐藏初始值,初始值,掉电保持,网络公开,注释,软元件地址,")
+    assert "1,aiHotReal,REAL,,12.5,保持,私有,热导浮点,," in csv_text
+    assert "2,aiHotFlag,BOOL,,OFF,不保持,私有,热导标志,," in csv_text
+
+    hdr_n, elems_n, max_y_n, has_br_n = _decompose_network_nodes(nets[0])
+    assert len(elems_n) >= 4 and max_y_n >= 4 and not has_br_n
+    single_clip = _encode_single_node_clip(elems_n[0]["node"])
+    assert decode_ld_clipboard(single_clip)["node_count"] == 1
+    hdr_clip = _encode_single_node_clip(hdr_n, force_max_y=max_y_n)
+    assert decode_ld_clipboard(hdr_clip)["bbox"]["max_y"] == max_y_n
+
     # 3. AutoShopProjectPatcher in-place modification & rollback
     demo = load_module(REPO_ROOT / "examples" / "02_build_custom_fb_fc_project.py", "demo02_patch")
     dst = tmp_root / "PatchTarget"
