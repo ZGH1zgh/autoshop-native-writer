@@ -17,7 +17,11 @@
 2. **随仓自带两套验证模板（`templates/`）**：
    - `templates/easy521-standard-plc/`：Easy521-0808TN 标准小型 PLC 工程模板（81 个干净源文件 + 原厂 `PLC.hcpp`，包含 `axisControl.FB`、`collectAxisAlarm.FB`、`singleValveCylinder.FB`、`doubleValveCylinder.FB`、`mapDigitalInputGroup.FB`、`mapDigitalOutputGroup.FB`、`productionStatistics.FB`、`signalTower.FC` 与 6 个标准结构体）。
    - `templates/reference/`：从零生成工程所需的空白原生底座（`blank-easy521/`、`blank-easy521-seed.hcpp`、`io-records/`、`fb-format/`、`gl20-input-format.data`）。
-3. **原生二进制静态质检（`autoshop_writer.auditor` / `tools/audit_project.py`）**：
+3. **自定义模板即插即用（BYOT）与通用 Agent Skill**：
+   - 根目录内置通用开源 [SKILL.md](SKILL.md)，支持作为独立 AI Agent Skill 直接安装使用；
+   - 提供 `tools/inspect_template.py` 一键扫描任意用户自有模板目录或 `.hcpp`，自动导出机型、`.FB`/`.FC` 引脚表、`.stru` 成员与 `.gvt` 清单；
+   - `AutoShopProjectBuilder` 支持 `显式参数 > 环境变量 / autoshop.template.json > 内置默认` 三层模板覆盖，支持直接传入 `.hcpp` 或其他汇川机型空白工程作为底座（详见 [自定义模板接入指南](docs/自定义模板接入指南.md)）。
+4. **原生二进制静态质检（`autoshop_writer.auditor` / `tools/audit_project.py`）**：
    - 三态退出码（`0` 通过 / `1` 检出高危违规 / `2` 解析失败），检查 `.hcp` 解码、`.hcpp` 完整性与同步、`.gvt`/`.stru`/`.LD` 注释完整率与禁忌符、物理点 `X/Y` 隔离、双 `OUT` 线圈写冲突、`MPS/MPP` 平衡、浮点精确相等告警等。
 
 ---
@@ -26,26 +30,31 @@
 
 ```text
 autoshop-native-writer/
+├── SKILL.md                          # 通用开源 Agent Skill 入口（原生支持用户自带模板）
+├── autoshop.template.example.json    # 自定义模板路径配置示例
 ├── autoshop_writer/                  # 独立 Python 包（仅依赖标准库）
-│   ├── __init__.py                   # 统一导出高阶 API 与底层模块
-│   ├── project_writer.py             # 高阶编排器 AutoShopProjectBuilder 与记录构建器
+│   ├── __init__.py                   # 统一导出高阶 API、模板扫描与底层模块
+│   ├── project_writer.py             # 高阶编排器 AutoShopProjectBuilder（支持 BYOT 三层覆盖）
+│   ├── template_inspector.py         # 任意模板目录 / .hcpp 接口自动扫描器
 │   ├── native_ld.py                  # .LD / .FB 变量编解码与梯形图布局引擎
 │   ├── native_helpers.py             # 原生读回、.hcp 加解密、图形 FB/FC 调用
 │   ├── hcpptool.py                   # .hcpp 归档读写、解包、roundtrip 校验
 │   ├── ldtool.py / ldstruct.py       # .LD 概要与版式结构比对工具
 │   └── auditor.py                    # 原生二进制静态质检模块
 ├── tools/
+│   ├── inspect_template.py           # CLI 模板接口扫描器（输出 Markdown / JSON）
 │   ├── buildEasy521Io.py             # Easy521 本体与 GL20 扩展 IO 样例生成器
 │   ├── audit_project.py              # CLI 静态质检入口
 │   └── sync_hcpp.py                  # CLI .hcpp 同步与逐字节校验工具
 ├── templates/
-│   ├── easy521-standard-plc/         # 标准小型 PLC 模板工程（含 7 FB + 1 FC + 6 STRU）
+│   ├── easy521-standard-plc/         # 默认标准小型 PLC 模板工程（含 7 FB + 1 FC + 6 STRU）
 │   └── reference/                    # 空白底座、.hcpp 种子与原生格式参考样件
 ├── examples/
 │   ├── 01_build_io_demo.py           # 生成本体 8入8出 与 扩展 16入8出 IO 样例
 │   └── 02_build_custom_fb_fc_project.py # 综合演示：标准块复用 + 自定义 STRU/FB/FC/GVT/LD
 ├── docs/
 │   ├── 快速开始.md
+│   ├── 自定义模板接入指南.md
 │   ├── 原生文件格式与写入顺序.md
 │   ├── 功能块与实例复现指南.md
 │   └── AutoShop实操避坑与故障恢复.md
@@ -78,7 +87,17 @@ python -X utf8 examples/01_build_io_demo.py
 python -X utf8 examples/02_build_custom_fb_fc_project.py --output ./out/demo_project
 ```
 
-### 3. 对生成的工程运行静态质检与归档同步
+### 3. 接入你自己的模板（BYOT）
+
+```powershell
+# 扫描你自己的模板工程目录或 .hcpp，输出所有 FB/FC 引脚与结构体清单
+python -X utf8 tools/inspect_template.py "D:\MyTemplates\MyPLC"
+
+# 或通过环境变量零改代码切换默认模板目录
+$env:AUTOSHOP_TEMPLATE_DIR = "D:\MyTemplates\MyPLC"
+```
+
+### 4. 对生成的工程运行静态质检与归档同步
 
 ```powershell
 # 原生二进制静态质检（加 --strict-hcpp 严格校验 .hcpp 同步）
@@ -88,7 +107,7 @@ python -X utf8 tools/audit_project.py ./out/demo_project --strict-hcpp
 python -X utf8 tools/sync_hcpp.py ./out/demo_project
 ```
 
-### 4. 在 Python 代码中调用高阶写入 API
+### 5. 在 Python 代码中调用高阶写入 API
 
 ```python
 from autoshop_writer import (
@@ -128,7 +147,9 @@ print(summary)
 
 ## 文档索引
 
+- [Agent Skill 入口 (SKILL.md)](SKILL.md)
 - [快速开始](docs/快速开始.md)
+- [自定义模板接入指南（BYOT）](docs/自定义模板接入指南.md)
 - [原生文件格式与写入顺序](docs/原生文件格式与写入顺序.md)
 - [功能块与实例复现指南](docs/功能块与实例复现指南.md)
 - [AutoShop 实操避坑与故障恢复](docs/AutoShop实操避坑与故障恢复.md)

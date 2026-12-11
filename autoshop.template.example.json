@@ -1,0 +1,5 @@
+{
+  "standard_template_dir": "./templates/easy521-standard-plc",
+  "base_dir": "./templates/reference/blank-easy521",
+  "seed_hcpp": "./templates/reference/blank-easy521-seed.hcpp"
+}

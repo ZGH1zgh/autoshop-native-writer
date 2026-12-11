@@ -19,10 +19,13 @@ from __future__ import annotations
 from copy import deepcopy
 from enum import IntEnum
 import hashlib
+import json
+import os
 from pathlib import Path
 import re
 import shutil
 import struct
+import tempfile
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -85,6 +88,71 @@ def get_reference_dir() -> Path:
 
 def get_standard_template_dir() -> Path:
     return get_repo_root() / "templates" / "easy521-standard-plc"
+
+
+def load_template_config(config_path: Path | str | None = None) -> dict[str, Path]:
+    """Load optional autoshop.template.json config (resolved relative to config file)."""
+    candidates: list[Path] = []
+    if config_path is not None:
+        candidates.append(Path(config_path))
+    else:
+        env_cfg = os.environ.get("AUTOSHOP_TEMPLATE_CONFIG", "").strip()
+        if env_cfg:
+            candidates.append(Path(env_cfg))
+        candidates.append(Path.cwd() / "autoshop.template.json")
+
+    for cfg_file in candidates:
+        if cfg_file.is_file():
+            raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+            base = cfg_file.resolve().parent
+            out: dict[str, Path] = {}
+            for key in ("base_dir", "seed_hcpp", "standard_template_dir"):
+                val = raw.get(key)
+                if val:
+                    p = Path(val)
+                    out[key] = p if p.is_absolute() else (base / p).resolve()
+            return out
+    return {}
+
+
+def resolve_template_paths(
+    *,
+    base_dir: Path | str | None = None,
+    seed_hcpp: Path | str | None = None,
+    standard_template_dir: Path | str | None = None,
+    config_path: Path | str | None = None,
+) -> dict[str, Path]:
+    """Resolve template paths with 3-tier precedence: explicit > env/config > bundled defaults."""
+    cfg = load_template_config(config_path)
+
+    def pick(explicit: Path | str | None, env_key: str, cfg_key: str, default: Path) -> Path:
+        if explicit is not None:
+            return Path(explicit).resolve()
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            return Path(env_val).resolve()
+        if cfg_key in cfg:
+            return cfg[cfg_key]
+        return default
+
+    resolved_base = pick(base_dir, "AUTOSHOP_BASE_DIR", "base_dir", get_reference_dir() / "blank-easy521")
+    resolved_std = pick(standard_template_dir, "AUTOSHOP_TEMPLATE_DIR", "standard_template_dir", get_standard_template_dir())
+    # If custom base_dir has a matching .hcpp and user did not specify seed_hcpp, prefer base's .hcpp
+    default_seed = get_reference_dir() / "blank-easy521-seed.hcpp"
+    if seed_hcpp is None and not os.environ.get("AUTOSHOP_SEED_HCPP", "").strip() and "seed_hcpp" not in cfg:
+        if resolved_base.is_file() and resolved_base.suffix.lower() == ".hcpp":
+            default_seed = resolved_base
+        elif resolved_base.is_dir():
+            base_hcpps = sorted(resolved_base.glob("*.hcpp"))
+            if base_hcpps:
+                default_seed = base_hcpps[0]
+    resolved_seed = pick(seed_hcpp, "AUTOSHOP_SEED_HCPP", "seed_hcpp", default_seed)
+
+    return {
+        "base_dir": resolved_base,
+        "seed_hcpp": resolved_seed,
+        "standard_template_dir": resolved_std,
+    }
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -650,7 +718,7 @@ def unpack_hcpp(hcpp_path: Path | str, out_dir: Path | str) -> Path:
 # ---------------------------------------------------------------------------
 
 class AutoShopProjectBuilder:
-    """Fluent native project builder for Easy521-0808TN (AutoShop V4.12.0.3)."""
+    """Fluent native project builder for AutoShop V4.12 (supports bundled or user-supplied templates)."""
 
     def __init__(
         self,
@@ -661,17 +729,22 @@ class AutoShopProjectBuilder:
         base_dir: Path | str | None = None,
         seed_hcpp: Path | str | None = None,
         standard_template_dir: Path | str | None = None,
+        config_path: Path | str | None = None,
         system_axis: str = "Axis_0",
         max_cond_w: int = 18,
     ) -> None:
+        resolved = resolve_template_paths(
+            base_dir=base_dir,
+            seed_hcpp=seed_hcpp,
+            standard_template_dir=standard_template_dir,
+            config_path=config_path,
+        )
         self.output_dir = Path(output_dir)
         self.project_name = project_name
         self.description = description
-        self.base_dir = Path(base_dir) if base_dir else (get_reference_dir() / "blank-easy521")
-        self.seed_hcpp = Path(seed_hcpp) if seed_hcpp else (get_reference_dir() / "blank-easy521-seed.hcpp")
-        self.standard_template_dir = (
-            Path(standard_template_dir) if standard_template_dir else get_standard_template_dir()
-        )
+        self.base_dir = resolved["base_dir"]
+        self.seed_hcpp = resolved["seed_hcpp"]
+        self.standard_template_dir = resolved["standard_template_dir"]
         self.system_axis = system_axis
         self.max_cond_w = max_cond_w
 
@@ -688,23 +761,45 @@ class AutoShopProjectBuilder:
         self._subroutines: list[tuple[str, list[dict], str | None]] = []
         self._local_input_cfg: Path | None = None
         self._ecat_spec: tuple[Path, tuple[str, str] | None] | None = None
+        self._temp_dirs: list[Path] = []
+
+    def _ensure_dir(self, path: Path) -> Path:
+        """If a template path is a .hcpp archive, unpack it silently to a managed temp dir."""
+        if path.is_dir():
+            return path
+        if path.is_file() and path.suffix.lower() == ".hcpp":
+            tmp = Path(tempfile.mkdtemp(prefix="autoshop-tpl-"))
+            c = hcpptool.Container.load(str(path))
+            for m in c.members:
+                safe = m.name.replace("/", "_").replace("\\", "_")
+                (tmp / safe).write_bytes(m.data)
+            self._temp_dirs.append(tmp)
+            return tmp
+        raise FileNotFoundError(f"Template path does not exist: {path}")
+
+    def _cleanup_temps(self) -> None:
+        while self._temp_dirs:
+            shutil.rmtree(self._temp_dirs.pop(), ignore_errors=True)
 
     def copy_standard_fb(self, fb_name: str, *, src_dir: Path | str | None = None) -> AutoShopProjectBuilder:
-        src = (Path(src_dir) if src_dir else self.standard_template_dir) / f"{fb_name}.FB"
+        root = self._ensure_dir(Path(src_dir)) if src_dir else self._ensure_dir(self.standard_template_dir)
+        src = root / f"{fb_name}.FB"
         if not src.is_file():
             raise FileNotFoundError(f"Standard FB not found: {src}")
         self._std_fbs.append((fb_name, src))
         return self
 
     def copy_standard_fc(self, fc_name: str, *, src_dir: Path | str | None = None) -> AutoShopProjectBuilder:
-        src = (Path(src_dir) if src_dir else self.standard_template_dir) / f"{fc_name}.FC"
+        root = self._ensure_dir(Path(src_dir)) if src_dir else self._ensure_dir(self.standard_template_dir)
+        src = root / f"{fc_name}.FC"
         if not src.is_file():
             raise FileNotFoundError(f"Standard FC not found: {src}")
         self._std_fcs.append((fc_name, src))
         return self
 
     def copy_standard_struct(self, struct_name: str, *, src_dir: Path | str | None = None) -> AutoShopProjectBuilder:
-        src = (Path(src_dir) if src_dir else self.standard_template_dir) / f"{struct_name}.stru"
+        root = self._ensure_dir(Path(src_dir)) if src_dir else self._ensure_dir(self.standard_template_dir)
+        src = root / f"{struct_name}.stru"
         if not src.is_file():
             raise FileNotFoundError(f"Standard structure not found: {src}")
         self._std_strus.append((struct_name, src))
@@ -835,7 +930,28 @@ class AutoShopProjectBuilder:
         lines.append("")
         return "\r\n".join(lines).encode("utf-8")
 
+    def _find_header_sample(self, base_dir: Path, suffix: str, fallback: Path) -> Path:
+        """Prefer a same-suffix sample from user's base_dir or standard_template_dir for cross-model compatibility."""
+        for candidate_dir in (base_dir, self.standard_template_dir):
+            if not candidate_dir.is_dir():
+                continue
+            for p in sorted(candidate_dir.iterdir()):
+                if not p.is_file():
+                    continue
+                if p.suffix.lower() != suffix.lower():
+                    continue
+                if suffix.lower() == ".gvt" and p.name.upper().startswith(("SYS_", "_SYS_")):
+                    continue
+                return p
+        return fallback
+
     def build(self, *, overwrite: bool = True, sync_archive: bool = True, verify: bool = True) -> dict:
+        try:
+            return self._build_impl(overwrite=overwrite, sync_archive=sync_archive, verify=verify)
+        finally:
+            self._cleanup_temps()
+
+    def _build_impl(self, *, overwrite: bool = True, sync_archive: bool = True, verify: bool = True) -> dict:
         dst = self.output_dir
         if dst.exists():
             if not overwrite:
@@ -843,16 +959,34 @@ class AutoShopProjectBuilder:
             shutil.rmtree(dst)
         dst.mkdir(parents=True, exist_ok=True)
 
-        # 1. Copy clean blank Easy521 base
+        base_dir = self._ensure_dir(self.base_dir)
+        fallback_ref = get_reference_dir()
+
+        # 1. Copy clean base (strips old user POUs/FBs/FCs/structs/GVTs so user can pass any template project as base)
         shutil.copytree(
-            self.base_dir,
+            base_dir,
             dst,
             dirs_exist_ok=True,
             ignore=shutil.ignore_patterns(
-                "Temp", "Compile", "SBR_001.LD", "INT_001.LD", "变量表.gvt",
-                "*.hcpp", "*.hcpBAK", "*.log", "*.prg", "*.tmp",
+                "Temp", "Compile", "Simulator", "OnlineVersion", "InteractiveFile",
+                "*.hcpp", "*.hcpBAK", "*.datBAK", "*.log", "*.prg", "*.tmp",
+                "*.idx", "*.crs", "*.am", "*.vi", "*.foid", "*.ab",
+                "*.FB", "*.FC", "*.stru", "*.csv",
             ),
         )
+        # Remove non-MAIN .LD and user .gvt files copied from custom base projects
+        for p in list(dst.iterdir()):
+            if not p.is_file():
+                continue
+            if p.suffix.lower() == ".ld" and p.name.upper() != "MAIN.LD":
+                p.unlink()
+            elif p.suffix.lower() == ".gvt" and not p.name.upper().startswith(("SYS_", "_SYS_")):
+                p.unlink()
+
+        # Resolve format headers dynamically (user base/template first, bundled reference fallback)
+        ref_fb_hdr = self._find_header_sample(base_dir, ".FB", fallback_ref / "fb-format" / "mapDigitalInputGroup.FB")
+        ref_stru_hdr = self._find_header_sample(base_dir, ".stru", fallback_ref / "io-records" / "DI_X.stru")
+        ref_gvt_hdr = self._find_header_sample(base_dir, ".gvt", fallback_ref / "blank-easy521" / "变量表.gvt")
 
         # 2. Optional hardware configs (GL20 / EtherCat.dat)
         if self._local_input_cfg is not None:
@@ -880,18 +1014,18 @@ class AutoShopProjectBuilder:
 
         # 4. Write custom FBs & FCs
         for fb_name, var_defs, nets in self._custom_fbs:
-            build_native_fb(dst, fb_name, var_defs, nets, max_cond_w=self.max_cond_w)
+            build_native_fb(dst, fb_name, var_defs, nets, ref_fb=ref_fb_hdr, max_cond_w=self.max_cond_w)
         for fc_name, var_defs, nets in self._custom_fcs:
-            build_native_fc(dst, fc_name, var_defs, nets, max_cond_w=self.max_cond_w)
+            build_native_fc(dst, fc_name, var_defs, nets, ref_fb_or_fc=ref_fb_hdr, max_cond_w=self.max_cond_w)
 
         # 5. Write IO & custom structures
         for s_name, cmt in self._io_strus:
             write_io_structure(dst, s_name, cmt)
         for s_name, members in self._custom_strus:
-            write_custom_structure(dst, s_name, members)
+            write_custom_structure(dst, s_name, members, ref_stru=ref_stru_hdr)
 
         # 6. Write global variable tables (.gvt)
-        gvt_header = (self.base_dir / "变量表.gvt").read_bytes()[:217]
+        gvt_header = ref_gvt_hdr.read_bytes()[:217]
         if not self._gvts:
             self._gvts.append(("变量表", [], None))
         for gvt_name, rows, _ in self._gvts:
@@ -899,12 +1033,16 @@ class AutoShopProjectBuilder:
 
         # 7. Write 功能块实例.fbi
         fbi_path = dst / "功能块实例.fbi"
-        fbi_blank = fbi_path.read_bytes()
+        if not fbi_path.is_file():
+            shutil.copy2(fallback_ref / "blank-easy521" / "功能块实例.fbi", fbi_path)
+        fbi_blank = (fallback_ref / "blank-easy521" / "功能块实例.fbi").read_bytes()
+        fbi_hdr = fbi_path.read_bytes()[:217]
+        fbi_tail = fbi_blank[221:]
         fbi_blobs = [
             fbi_record(inst, fb_type, cmt, addr, slot)
             for slot, (inst, fb_type, cmt, addr) in enumerate(self._fbi_entries)
         ]
-        fbi_path.write_bytes(fbi_blank[:217] + ld.u32(len(fbi_blobs)) + b"".join(fbi_blobs) + fbi_blank[221:])
+        fbi_path.write_bytes(fbi_hdr + ld.u32(len(fbi_blobs)) + b"".join(fbi_blobs) + fbi_tail)
 
         # 8. Write MAIN.LD & subroutines (.LD)
         ld_header = (dst / "MAIN.LD").read_bytes()[:217]
@@ -920,25 +1058,30 @@ class AutoShopProjectBuilder:
         # 9. Write folder.txt
         (dst / "folder.txt").write_bytes(self._build_folder_txt())
 
-        # 10. Register everything cleanly in .hcp XML metadata
+        # 10. Register everything cleanly in .hcp XML metadata (works with both blank & populated custom bases)
         orig_hcp = next(dst.glob("*.hcp"))
         root = ET.fromstring(nh.decode_metadata(orig_hcp.read_bytes()))
-        files_map = {f.findtext("FileName"): f for f in root.findall("file")}
-        default_sbr = files_map["SBR_001.LD"]
-        default_int = files_map["INT_001.LD"]
-        default_gvt = files_map["变量表.gvt"]
-        root.remove(default_sbr)
-        root.remove(default_int)
+        blank_root = ET.fromstring(
+            nh.decode_metadata((fallback_ref / "blank-easy521" / "easy521IoValidation.hcp").read_bytes())
+        )
+        blank_files = {f.findtext("FileName"): f for f in blank_root.findall("file")}
+        tpl_sbr = deepcopy(blank_files["SBR_001.LD"])
+        tpl_gvt = deepcopy(blank_files["变量表.gvt"])
 
-        next_id = max(int(f.attrib["id"]) for f in root.findall("file")) + 1
+        # Remove existing user GVT / non-MAIN LD / STRU / FB / FC entries from base .hcp before re-registering
+        for f_el in list(root.findall("file")):
+            fn = (f_el.findtext("FileName") or "").strip()
+            low = fn.lower()
+            if (low.endswith(".ld") and low != "main.ld") or low.endswith((".stru", ".fb", ".fc")):
+                root.remove(f_el)
+            elif low.endswith(".gvt") and not fn.upper().startswith(("SYS_", "_SYS_")):
+                root.remove(f_el)
+
+        next_id = max((int(f.attrib["id"]) for f in root.findall("file")), default=0) + 1
 
         # GVTs
-        first_gvt_name = self._gvts[0][0]
-        default_gvt.find("Caption").text = first_gvt_name
-        default_gvt.find("Alias").text = first_gvt_name
-        default_gvt.find("FileName").text = f"{first_gvt_name}.gvt"
-        for gvt_name, _, _ in self._gvts[1:]:
-            e = deepcopy(default_gvt)
+        for gvt_name, _, _ in self._gvts:
+            e = deepcopy(tpl_gvt)
             e.set("id", str(next_id))
             next_id += 1
             e.find("Caption").text = gvt_name
@@ -948,7 +1091,7 @@ class AutoShopProjectBuilder:
 
         # Subroutines (POUID 0..N-1)
         for pou_id, (sbr_name, _, _) in enumerate(self._subroutines):
-            e = deepcopy(default_sbr)
+            e = deepcopy(tpl_sbr)
             e.set("id", str(next_id))
             next_id += 1
             e.find("Caption").text = sbr_name
@@ -964,7 +1107,7 @@ class AutoShopProjectBuilder:
             + [n for n, _ in self._custom_strus]
         )
         for s_name in all_stru_names:
-            e = deepcopy(default_gvt)
+            e = deepcopy(tpl_gvt)
             e.set("id", str(next_id))
             next_id += 1
             e.find("FileType").text = "31"
@@ -975,7 +1118,7 @@ class AutoShopProjectBuilder:
             root.append(e)
 
         # FBs (from verified block-entry.xml)
-        fb_entry_tpl = ET.parse(get_reference_dir() / "fb-format" / "block-entry.xml").getroot()
+        fb_entry_tpl = ET.parse(fallback_ref / "fb-format" / "block-entry.xml").getroot()
         all_fb_names = [n for n, _ in self._std_fbs] + [n for n, _, _ in self._custom_fbs]
         for fb_name in all_fb_names:
             e = deepcopy(fb_entry_tpl)
@@ -1010,7 +1153,8 @@ class AutoShopProjectBuilder:
                 node.text = self.project_name
 
         dst_hcp = dst / f"{self.project_name}.hcp"
-        orig_hcp.rename(dst_hcp)
+        if orig_hcp != dst_hcp:
+            orig_hcp.rename(dst_hcp)
         dst_hcp.write_bytes(nh.serialize_metadata(root))
 
         # 11. Pack .hcpp archive
@@ -1028,6 +1172,8 @@ class AutoShopProjectBuilder:
             "project_dir": str(dst),
             "hcp": str(dst_hcp),
             "hcpp": hcpp_report,
+            "base_dir": str(self.base_dir),
+            "standard_template_dir": str(self.standard_template_dir),
             "gvts": len(self._gvts),
             "structures": len(all_stru_names),
             "fbs": len(all_fb_names),

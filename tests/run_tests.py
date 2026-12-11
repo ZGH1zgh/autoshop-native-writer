@@ -3,6 +3,8 @@
 """Isolated regression test suite for autoshop-native-writer (stdlib only)."""
 
 from pathlib import Path
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -18,19 +20,26 @@ from autoshop_writer import (
     AutoShopProjectBuilder,
     AuditParseError,
     DataType,
+    VarCategory,
     audit_net_widths,
     audit_project_data,
     coil,
     contact,
+    fb_call,
+    fb_var,
     get_reference_dir,
     get_standard_template_dir,
     hcpptool,
+    inspect_template,
     instruction,
     native_helpers as nh,
     network,
     patch_ethercat_axis_name,
+    render_template_markdown,
+    resolve_template_paths,
     rung,
     scalar_var,
+    struct_var,
     sync_hcpp,
     validate_gvt_comment,
     verify_hcpp,
@@ -199,6 +208,111 @@ def test_negative_guards_and_auditor_rules(tmp_root: Path) -> None:
     print("[PASS] test_negative_guards_and_auditor_rules")
 
 
+def test_template_inspector_and_byot(tmp_root: Path) -> None:
+    std = get_standard_template_dir()
+    info_dir = inspect_template(std)
+    info_hcpp = inspect_template(std / "PLC.hcpp")
+
+    assert info_dir["metadata"]["controller_model"] == "H6UA8"
+    assert len(info_dir["blocks"]) == 8
+    assert len(info_dir["structures"]) == 6
+    assert [b["file"] for b in info_dir["blocks"]] == [b["file"] for b in info_hcpp["blocks"]]
+    assert [s["file"] for s in info_dir["structures"]] == [s["file"] for s in info_hcpp["structures"]]
+
+    md = render_template_markdown(info_dir)
+    assert "axisControl" in md and "signalTower" in md and "VAR_INPUT" in md
+
+    # CLI inspect_template.py test
+    cli_insp = subprocess.run(
+        [sys.executable, "-X", "utf8", str(REPO_ROOT / "tools" / "inspect_template.py"), str(std / "PLC.hcpp"), "--json"],
+        capture_output=True, text=True,
+    )
+    assert cli_insp.returncode == 0, cli_insp.stderr
+    parsed = json.loads(cli_insp.stdout)
+    assert len(parsed["blocks"]) == 8
+
+    # Simulate external user supplying their own .hcpp template via autoshop.template.json
+    user_tpl_dir = tmp_root / "user_own_template"
+    user_tpl_dir.mkdir()
+    user_hcpp = user_tpl_dir / "MyCompanyTemplate.hcpp"
+    shutil.copy2(std / "PLC.hcpp", user_hcpp)
+
+    cfg_file = tmp_root / "autoshop.template.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "standard_template_dir": str(user_hcpp),
+                "base_dir": str(user_hcpp),
+                "seed_hcpp": str(user_hcpp),
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Verify precedence: env overrides config
+    old_env = os.environ.get("AUTOSHOP_TEMPLATE_DIR")
+    try:
+        os.environ["AUTOSHOP_TEMPLATE_DIR"] = str(std)
+        res_env = resolve_template_paths(config_path=cfg_file)
+        assert res_env["standard_template_dir"] == std.resolve()
+        del os.environ["AUTOSHOP_TEMPLATE_DIR"]
+        res_cfg = resolve_template_paths(config_path=cfg_file)
+        assert res_cfg["standard_template_dir"] == user_hcpp.resolve()
+        assert res_cfg["base_dir"] == user_hcpp.resolve()
+    finally:
+        if old_env is not None:
+            os.environ["AUTOSHOP_TEMPLATE_DIR"] = old_env
+        else:
+            os.environ.pop("AUTOSHOP_TEMPLATE_DIR", None)
+
+    # Build a clean new project directly from user's populated .hcpp template
+    byot_out = tmp_root / "ByotNewMachine"
+    b = AutoShopProjectBuilder(byot_out, "ByotNewMachine", description="用户自有模板派生验证", config_path=cfg_file)
+    b.copy_standard_fb("singleValveCylinder")
+    b.copy_standard_struct("cylinderSettings")
+    b.add_fb(
+        "userHelperFb",
+        [
+            fb_var("BOOL", DataType.BOOL, "inSig", "输入信号", VarCategory.INPUT),
+            fb_var("BOOL", DataType.BOOL, "outSig", "输出信号", VarCategory.OUTPUT),
+        ],
+        [network("直通示例", [rung([contact("inSig")], [coil("outSig")])])],
+    )
+    b.add_gvt(
+        "UserVars",
+        [
+            scalar_var(DataType.BOOL, "cmdRun", "OFF", "运行命令"),
+            scalar_var(DataType.BOOL, "stateRun", "OFF", "运行状态"),
+            struct_var("cylCfg", "cylinderSettings", "(BYPASSSENSORS:=OFF\x07屏蔽感应器, TIMEOUTMS:=2000\x07超时毫秒)", "气缸参数设置", address=0x02100100),
+        ],
+        folder="用户变量",
+    )
+    b.add_fbi("helperInst1", "userHelperFb", "用户辅助块实例")
+    b.set_main([network("调用用户子程序", [rung([contact("TRUE")], [instruction("CALL SBR_userLogic")])])])
+    b.add_subroutine(
+        "SBR_userLogic",
+        [
+            network(
+                "调用自定义功能块",
+                [rung([contact("TRUE")], [fb_call("userHelperFb", "helperInst1", inputs=[("inSig", "cmdRun")], outputs=[("outSig", "stateRun")])])],
+            )
+        ],
+        folder="01_用户逻辑",
+    )
+    summary = b.build(sync_archive=True, verify=True)
+    assert summary["hcpp"]["roundtrip_ok"] is True
+    # Ensure old template user files were stripped cleanly (only new ones remain)
+    assert not (byot_out / "SBR_011_Ecat_0.LD").exists()
+    assert not (byot_out / "Alarm.gvt").exists()
+    assert (byot_out / "singleValveCylinder.FB").is_file()
+    assert (byot_out / "userHelperFb.FB").is_file()
+
+    audit_rep = audit_project_data(byot_out, strict_hcpp=True)
+    assert audit_rep["status"] == "PASS", audit_rep["issues"]
+    print("[PASS] test_template_inspector_and_byot")
+
+
 def main() -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="autoshop-writer-tests-"))
     try:
@@ -206,6 +320,7 @@ def main() -> int:
         test_io_generator_and_roundtrip(tmp_root)
         test_high_level_builder_and_audit(tmp_root)
         test_negative_guards_and_auditor_rules(tmp_root)
+        test_template_inspector_and_byot(tmp_root)
         print("\nALL TESTS PASSED!")
         return 0
     finally:

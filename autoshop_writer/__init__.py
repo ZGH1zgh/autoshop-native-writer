@@ -3,6 +3,7 @@
 
 from . import hcpptool, ldstruct, ldtool, native_helpers, native_ld
 from .auditor import AuditParseError, audit_project_data
+from .template_inspector import inspect_template, read_block_interface, render_template_markdown
 from .project_writer import (
     AutoShopProjectBuilder,
     DEFAULT_ARRAY_TAIL,
@@ -27,10 +28,12 @@ from .project_writer import (
     get_repo_root,
     get_standard_template_dir,
     instruction,
+    load_template_config,
     nc_contact,
     network,
     patch_ethercat_axis_name,
     primitive_array_var,
+    resolve_template_paths,
     rising_contact,
     rung,
     scalar_var,
@@ -54,6 +57,11 @@ __all__ = [
     "ldstruct",
     "AuditParseError",
     "audit_project_data",
+    "inspect_template",
+    "read_block_interface",
+    "render_template_markdown",
+    "load_template_config",
+    "resolve_template_paths",
     "AutoShopProjectBuilder",
     "DEFAULT_ARRAY_TAIL",
     "DataType",
