@@ -612,6 +612,124 @@ def test_clipboard_codecs_and_inplace_patcher(tmp_root: Path) -> None:
     except ValueError:
         pass
 
+    # 2d. One-call standard axis/cylinder(single+double)/prodStats/IO/signalTower generators + .fe libs + FBI/struct CSV
+    from autoshop_writer import (
+        build_double_valve_cylinder_networks,
+        build_io_mapping_networks,
+        build_production_stats_network,
+        build_signal_tower_network,
+        build_standard_axis_networks,
+        build_standard_cylinder_networks,
+        export_fbi_csv,
+        get_standard_fe_paths,
+    )
+
+    fe_paths = get_standard_fe_paths()
+    assert fe_paths["fb"].is_file() and fe_paths["fb"].stat().st_size > 10000
+    assert fe_paths["fc"].is_file() and fe_paths["fc"].stat().st_size > 5000
+
+    ax_nets = build_standard_axis_networks(1)
+    assert len(ax_nets) == 16
+    ax_dec = decode_ld_clipboard(encode_ld_clipboard(ax_nets))
+    assert ax_dec["node_count"] > 100
+    # Verify N07 (jog prefix) & N14 (shared OR reset fanout) have zero duplicate node IDs
+    for idx_chk in (6, 13):
+        nd_chk = decode_ld_clipboard(encode_ld_clipboard([ax_nets[idx_chk]]))["nodes"]
+        ids_chk = [n["id"] for n in nd_chk]
+        assert len(ids_chk) == len(set(ids_chk)), f"Duplicate node IDs in axis net {idx_chk + 1}"
+
+    cyl_nets = build_standard_cylinder_networks(
+        "clampCyl",
+        label="夹紧气缸",
+        fb_instance="clampCylFb",
+        valve_output="outputCommands[0].ab[1]",
+        ext_sensor="clampCylExtSen",
+        ret_sensor="clampCylRetSen",
+        settings_var="clampCylSet",
+        hmi_ext_cmd="hmiClampCylExtCmd",
+        hmi_ret_cmd="hmiClampCylRetCmd",
+        auto_ext_req="autoClampExtReq",
+        auto_ret_req="autoClampRetReq",
+        alarm_var="clampCylAlarm",
+        fault_code_var="clampCylFaultCode",
+        manual_ext_nc_interlocks=("axisData[1].absoluteBusy", "axisData[1].homeBusy"),
+    )
+    assert len(cyl_nets) == 4
+    assert decode_ld_clipboard(encode_ld_clipboard(cyl_nets))["node_count"] > 30
+
+    dbl_cyl_nets = build_double_valve_cylinder_networks(
+        "flipCyl",
+        label="翻转双阀气缸",
+        fb_instance="flipCylFb",
+        extend_valve="flipCylExtValve",
+        retract_valve="flipCylRetValve",
+        ext_sensor="flipCylExtSen",
+        ret_sensor="flipCylRetSen",
+        settings_var="flipCylSet",
+        hmi_ext_cmd="hmiFlipCylExtCmd",
+        hmi_ret_cmd="hmiFlipCylRetCmd",
+        auto_ext_req="autoFlipExtReq",
+        auto_ret_req="autoFlipRetReq",
+        alarm_var="flipCylAlarm",
+        fault_code_var="flipCylFaultCode",
+        manual_ext_nc_interlocks=("axisData[2].absoluteBusy", "axisData[2].homeBusy"),
+        manual_ret_nc_interlocks=("axisData[2].absoluteBusy", "axisData[2].homeBusy"),
+    )
+    assert len(dbl_cyl_nets) == 4
+    dbl_fb_nodes = [n for n in decode_ld_clipboard(encode_ld_clipboard([dbl_cyl_nets[3]]))["nodes"] if n["kind"] == 15]
+    assert len(dbl_fb_nodes) == 1 and dbl_fb_nodes[0]["width"] == 5 and dbl_fb_nodes[0]["height"] == 14
+    assert "retractValve" in " ".join(dbl_fb_nodes[0]["extra"]["strings"])
+
+    ps_net = build_production_stats_network()
+    ps_nodes = [n for n in decode_ld_clipboard(encode_ld_clipboard([ps_net]))["nodes"] if n["kind"] == 15]
+    assert len(ps_nodes) == 1 and ps_nodes[0]["width"] == 5 and ps_nodes[0]["height"] == 18
+    assert ps_nodes[0]["extra"]["ins"] == 3 and ps_nodes[0]["extra"]["outs"] == 8
+
+    # Verify alternatives + rungs fanout & strict unknown-key rejection in native_ld
+    fanout_net = {
+        "comment": "并联公因式向右分支校验",
+        "alternatives": [[contact("hmiRunCmd")], [contact("inputStatus[0].bits[0]")]],
+        "rungs": [
+            rung([contact("machineHomeOk")], [instruction("SET machineRunRequested")]),
+            rung([nc_contact("machineHomeOk")], [instruction("SET startBeforeHomeAlarm")]),
+        ],
+    }
+    fn_nodes = decode_ld_clipboard(encode_ld_clipboard([fanout_net]))["nodes"]
+    assert len([n["id"] for n in fn_nodes]) == len({n["id"] for n in fn_nodes})
+    try:
+        encode_ld_clipboard([{"comment": "非法键拦截", "alternatives": [[contact("M0")]], "tail_conds": [contact("M1")], "result": coil("M2")}])
+        raise AssertionError("Should reject unknown network key 'tail_conds'")
+    except ValueError:
+        pass
+
+    assert len(build_io_mapping_networks("input", "inputGroup1")) == 1
+    assert decode_ld_clipboard(encode_ld_clipboard([build_signal_tower_network()]))["node_count"] == 3
+
+    fbi_csv = export_fbi_csv([("axis1Fb", "axisControl", "轴1控制实例"), ("clampCylFb", "singleValveCylinder", "夹紧缸实例")], tmp_root / "fbi.csv")
+    fbi_txt = fbi_csv.read_bytes().decode("gbk")
+    assert fbi_txt.startswith("序号,变量名,数据类型,隐藏初始值,初始值,注释,")
+    assert "1,axis1Fb,axisControl,,...,轴1控制实例," in fbi_txt
+
+    struct_csv = export_gvt_csv(
+        [
+            {
+                "name": "clampCylSet",
+                "type": "cylinderSettings",
+                "initial": "...",
+                "retain": True,
+                "comment": "夹紧气缸参数设置",
+                "members": [
+                    {"name": "bypassSensors", "type": "BOOL", "initial": "OFF", "comment": "屏蔽到位感应"},
+                    {"name": "timeoutMs", "type": "DINT", "initial": "3000", "comment": "到位超时毫秒"},
+                ],
+            }
+        ],
+        tmp_root / "struct_gvt.csv",
+    )
+    st_txt = struct_csv.read_bytes().decode("gbk")
+    assert "1,clampCylSet,cylinderSettings,,...,保持,私有,夹紧气缸参数设置,," in st_txt
+    assert ",clampCylSet.timeoutMs,DINT,,3000,保持,私有,到位超时毫秒,," in st_txt
+
     # 3. AutoShopProjectPatcher in-place modification & rollback
     demo = load_module(REPO_ROOT / "examples" / "02_build_custom_fb_fc_project.py", "demo02_patch")
     dst = tmp_root / "PatchTarget"

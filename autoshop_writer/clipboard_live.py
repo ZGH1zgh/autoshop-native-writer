@@ -250,17 +250,25 @@ def export_gvt_csv(
     *,
     check_comment: bool = True,
 ) -> Path:
-    """Export variables to AutoShop V4.12 native GBK CSV format for '全局变量表 -> 右键 -> 导入(M)'."""
+    """Export scalar and struct variables to AutoShop V4.12 native GBK CSV format ('右键 -> 导入(M)')."""
     if not variables:
         raise ValueError("variables must not be empty")
-    rows = [_normalize_gvt_row(v, check_comment=check_comment) for v in variables]
     lines = ["序号,变量名,数据类型,隐藏初始值,初始值,掉电保持,网络公开,注释,软元件地址,"]
-    for idx, r in enumerate(rows, start=1):
-        # r = [name, dtype, init, init, retain, scope, comment, address, ...]
+    for idx, item in enumerate(variables, start=1):
+        r = _normalize_gvt_row(item, check_comment=check_comment)
         name, dtype, init_val, _init2, retain, scope, comment, address = r[:8]
-        # AutoShop native CSV is comma-delimited GBK without quotes; sanitize commas in comment
         safe_comment = comment.replace(",", "，").replace("\r", " ").replace("\n", " ")
-        lines.append(f"{idx},{name},{dtype},,{init_val},{retain},{scope},{safe_comment},{address},")
+        members = item.get("members") if isinstance(item, dict) else None
+        if members:
+            lines.append(f"{idx},{name},{dtype},, ...,{retain},{scope},{safe_comment},{address},".replace(", ...,", ",...,"))
+            for m in members:
+                m_name = str(m["name"]).strip()
+                m_type = str(m.get("type", "BOOL")).strip()
+                m_init = str(m.get("initial", "OFF" if m_type.upper() == "BOOL" else "0"))
+                m_cmt = str(m.get("comment", "")).replace(",", "，").replace("\r", " ").replace("\n", " ")
+                lines.append(f",{name}.{m_name},{m_type},,{m_init},{retain},{scope},{m_cmt},,")
+        else:
+            lines.append(f"{idx},{name},{dtype},,{init_val},{retain},{scope},{safe_comment},{address},")
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(("\r\n".join(lines) + "\r\n").encode("gbk"))
@@ -931,7 +939,7 @@ def _select_next_anchor_header(
     scan_bot = bottom - 48  # stay cleanly above horizontal scrollbar
 
     if first_network:
-        _mouse_click_screen(scan_x, scan_top + 20)
+        _mouse_click_screen(scan_x, scan_top + 90)
         _send_vk_chord([0x11, 0x24])  # Ctrl+Home -> jump to 网络1
         time.sleep(0.08)
         pixels = _scan_vertical_strip_rgb(scan_x, scan_top, scan_bot)
@@ -956,9 +964,9 @@ def _select_next_anchor_header(
                     _mouse_click_screen(scan_x, click_y)
                     time.sleep(0.05)
                     return (scan_x, click_y)
-        # Scroll down gently (2 notches) so we never overshoot a tall FB network's bottom border
-        _mouse_wheel_screen(mid_x, mid_y_view, -240)
-        time.sleep(0.06)
+        # Scroll down gently (1 notch) so we never overshoot a tall network's bottom border even at 175%+ DPI
+        _mouse_wheel_screen(mid_x, mid_y_view, -120)
+        time.sleep(0.05)
     raise RuntimeError(
         "Could not locate the next trailing empty network header below the pasted network. "
         "Ensure at least 1 empty network exists below the insertion point."
@@ -1000,6 +1008,102 @@ def _decompose_network_nodes(net: dict, *, system_axis: str = "Axis_0") -> tuple
     return hdr_node, elems, net_max_y, has_branches
 
 
+def _stream_networks_at_current_header(
+    main_hwnd: int,
+    fmt_ld: int,
+    networks: list[dict],
+    *,
+    element_delay_sec: float = 0.26,
+    network_delay_sec: float = 0.48,
+    system_axis: str = "Axis_0",
+    max_cond_w: int = 18,
+) -> list[dict[str, Any]]:
+    """Stream networks strictly above the ALREADY-SELECTED network header bar at smooth human-watchable pace."""
+    prepared = []
+    for net in networks:
+        hdr_node, elems, net_max_y, has_branches = _decompose_network_nodes(net, system_axis=system_axis)
+        full_clip = encode_ld_clipboard([net], system_axis=system_axis, max_cond_w=max_cond_w)
+        hdr_clip = _encode_single_node_clip(hdr_node, force_max_y=net_max_y)
+        elem_clips = [(e, _encode_single_node_clip(e["node"])) for e in elems]
+        prepared.append((net, hdr_clip, elem_clips, net_max_y, has_branches, full_clip))
+
+    stream_trace: list[dict[str, Any]] = []
+    for idx, (net, hdr_clip, elem_clips, net_max_y, has_branches, full_clip) in enumerate(prepared):
+        t0 = time.perf_counter()
+        if has_branches or not elem_clips:
+            _paste_clip_reliable(main_hwnd, fmt_ld, full_clip, wait_sec=max(0.44, float(network_delay_sec)))
+            if idx < len(prepared) - 1:
+                steps_down = 1 + max(1, (net_max_y + 1 - 1) // 2)
+                _send_vk_sequence([(0x28, steps_down)])
+                _sync_ui_fence(main_hwnd, pre_wait_sec=0.12)
+            stream_trace.append(
+                {
+                    "index": idx + 1,
+                    "comment": net.get("comment", ""),
+                    "mode": "whole_network_branch",
+                    "elements": len(elem_clips),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                }
+            )
+            continue
+
+        _paste_clip_reliable(main_hwnd, fmt_ld, hdr_clip, wait_sec=max(0.36, float(element_delay_sec) * 1.4))
+        _send_vk_sequence([(0x28, 1)])  # VK_DOWN into row 1 col 0
+        _sync_ui_fence(main_hwnd, pre_wait_sec=0.10, passes=1)
+
+        cur_x, cur_y = 0, 1
+        col_steps_from_zero = 0
+        prev_elem_w = 1
+        for e, e_clip in elem_clips:
+            nav_seq: list[tuple[int, int]] = []
+            if e["y"] > cur_y:
+                if col_steps_from_zero > 0:
+                    nav_seq.append((0x25, col_steps_from_zero))  # VK_LEFT -> col 0
+                down_steps = (e["y"] - cur_y) // 2
+                if down_steps > 0:
+                    nav_seq.append((0x28, down_steps))  # VK_DOWN (+2 rows per tap at col 0)
+                cur_x = 0
+                col_steps_from_zero = 0
+                prev_elem_w = 1
+                cur_y = e["y"]
+            right_steps = 0
+            while cur_x < e["x"]:
+                cur_x += prev_elem_w
+                prev_elem_w = 1
+                col_steps_from_zero += 1
+                right_steps += 1
+            if right_steps > 0:
+                nav_seq.append((0x27, right_steps))  # VK_RIGHT
+            if nav_seq:
+                _send_vk_sequence(nav_seq)
+                _sync_ui_fence(main_hwnd, pre_wait_sec=0.09, passes=1)
+            prev_elem_w = max(1, int(e["w"]))
+            is_heavy = int(e["kind"]) in (14, 15, 16)
+            wait_s = max(0.42, float(element_delay_sec) * 1.6) if is_heavy else max(0.24, float(element_delay_sec))
+            _paste_clip_reliable(main_hwnd, fmt_ld, e_clip, wait_sec=wait_s)
+
+        if idx < len(prepared) - 1:
+            end_seq: list[tuple[int, int]] = []
+            if col_steps_from_zero > 0:
+                end_seq.append((0x25, col_steps_from_zero))  # VK_LEFT
+            down_to_next = max(1, (net_max_y + 1 - cur_y) // 2)
+            end_seq.append((0x28, down_to_next))  # VK_DOWN
+            _send_vk_sequence(end_seq)
+            _sync_ui_fence(main_hwnd, pre_wait_sec=0.13)
+
+        stream_trace.append(
+            {
+                "index": idx + 1,
+                "comment": net.get("comment", ""),
+                "mode": "element_by_element",
+                "elements": len(elem_clips),
+                "net_max_y": net_max_y,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+        )
+    return stream_trace
+
+
 def live_paste_ladder(
     networks: list[dict],
     *,
@@ -1007,8 +1111,8 @@ def live_paste_ladder(
     maximize: bool = True,
     stream_networks: bool = False,
     stream_elements: bool = False,
-    network_delay_sec: float = 0.24,
-    element_delay_sec: float = 0.13,
+    network_delay_sec: float = 0.48,
+    element_delay_sec: float = 0.26,
     save_after: bool = False,
     title_contains: str = "",
     trigger_compile: bool = False,
@@ -1019,10 +1123,10 @@ def live_paste_ladder(
     """Encode ladder networks into 'LD Clip Format V3' and (Mode 2 default) auto-paste into maximized AutoShop.
 
     Modes (with auto_paste=True):
-      - stream_elements=True: High-speed Mode A contact-by-contact / block-by-block cascade synced via
+      - stream_elements=True: Mode A contact-by-contact / block-by-block visual cascade synced via
         Win32 WM_NULL UI fence + batched SendInput arrow keys (preserving all trailing empty networks
         untouched, zero empty networks between logic networks, zero deleted networks).
-      - stream_networks=True: Network-by-network rapid cascade in strict top-to-bottom order.
+      - stream_networks=True: Network-by-network cascade in strict top-to-bottom order.
       - Default (both False): Single-shot batch Ctrl+V paste.
     """
     payload = encode_ld_clipboard(networks, system_axis=system_axis, max_cond_w=max_cond_w)
@@ -1041,102 +1145,19 @@ def live_paste_ladder(
     try:
         if auto_paste and target_win is not None and stream_elements:
             main_hwnd = target_win["hwnd"]
-            # Pre-decompose every network BEFORE touching UI for blazing wall-clock speed
-            prepared = []
-            for net in networks:
-                hdr_node, elems, net_max_y, has_branches = _decompose_network_nodes(net, system_axis=system_axis)
-                full_clip = encode_ld_clipboard([net], system_axis=system_axis, max_cond_w=max_cond_w)
-                hdr_clip = _encode_single_node_clip(hdr_node, force_max_y=net_max_y)
-                elem_clips = [(e, _encode_single_node_clip(e["node"])) for e in elems]
-                prepared.append((net, hdr_clip, elem_clips, net_max_y, has_branches, full_clip))
-
             _activate_and_send_keys(main_hwnd, [], maximize=maximize, settle_sec=0.03, final_wait_sec=0.04)
             view_rect = _find_active_mdi_view_rect(main_hwnd)
-            # Select 网络1 (first empty anchor) once via Ctrl+Home + header bar click
             _select_next_anchor_header(view_rect, first_network=True)
-            _sync_ui_fence(main_hwnd, pre_wait_sec=0.015)
-
-            for idx, (net, hdr_clip, elem_clips, net_max_y, has_branches, full_clip) in enumerate(prepared):
-                t0 = time.perf_counter()
-                if has_branches or not elem_clips:
-                    # Preserve exact parallel branch topology atomically
-                    _paste_clip_reliable(main_hwnd, fmt_ld, full_clip, wait_sec=max(0.22, float(network_delay_sec)))
-                    # Advance cursor cleanly onto next empty anchor header in ONE batched SendInput
-                    if idx < len(prepared) - 1:
-                        cur_y = 1
-                        steps_down = 1 + max(1, (net_max_y + 1 - cur_y) // 2)
-                        _send_vk_sequence([(0x28, steps_down)])
-                        _sync_ui_fence(main_hwnd, pre_wait_sec=0.065)
-                    stream_trace.append(
-                        {
-                            "index": idx + 1,
-                            "comment": net.get("comment", ""),
-                            "mode": "whole_network_branch",
-                            "elements": len(elem_clips),
-                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                        }
-                    )
-                    continue
-
-                # 1. Pre-allocate empty network frame with exact title & row height above Empty Anchor 1
-                _paste_clip_reliable(main_hwnd, fmt_ld, hdr_clip, wait_sec=max(0.18, float(element_delay_sec) * 1.4))
-
-                # 2. Step DOWN once from selected network header into (x=0, y=1)
-                _send_vk_sequence([(0x28, 1)])  # VK_DOWN
-                _sync_ui_fence(main_hwnd, pre_wait_sec=0.055, passes=1)
-
-                # 3. Rapidly paste every single element left-to-right, top-to-bottom!
-                cur_x, cur_y = 0, 1
-                col_steps_from_zero = 0
-                prev_elem_w = 1
-                for e, e_clip in elem_clips:
-                    nav_seq: list[tuple[int, int]] = []
-                    if e["y"] > cur_y:
-                        if col_steps_from_zero > 0:
-                            nav_seq.append((0x25, col_steps_from_zero))  # VK_LEFT -> col 0
-                        down_steps = (e["y"] - cur_y) // 2
-                        if down_steps > 0:
-                            nav_seq.append((0x28, down_steps))  # VK_DOWN (+2 rows per tap at col 0)
-                        cur_x = 0
-                        col_steps_from_zero = 0
-                        prev_elem_w = 1
-                        cur_y = e["y"]
-                    right_steps = 0
-                    while cur_x < e["x"]:
-                        cur_x += prev_elem_w
-                        prev_elem_w = 1
-                        col_steps_from_zero += 1
-                        right_steps += 1
-                    if right_steps > 0:
-                        nav_seq.append((0x27, right_steps))  # VK_RIGHT
-                    if nav_seq:
-                        _send_vk_sequence(nav_seq)
-                        _sync_ui_fence(main_hwnd, pre_wait_sec=0.048, passes=1)
-                    prev_elem_w = max(1, int(e["w"]))
-                    is_heavy = int(e["kind"]) in (14, 15, 16)
-                    wait_s = max(0.21, float(element_delay_sec) * 1.6) if is_heavy else max(0.12, float(element_delay_sec))
-                    _paste_clip_reliable(main_hwnd, fmt_ld, e_clip, wait_sec=wait_s)
-
-                # 4. Return to col 0 and step straight onto Empty Anchor 1 header (y = net_max_y + 1) in ONE batch
-                if idx < len(prepared) - 1:
-                    end_seq: list[tuple[int, int]] = []
-                    if col_steps_from_zero > 0:
-                        end_seq.append((0x25, col_steps_from_zero))  # VK_LEFT
-                    down_to_next = max(1, (net_max_y + 1 - cur_y) // 2)
-                    end_seq.append((0x28, down_to_next))  # VK_DOWN
-                    _send_vk_sequence(end_seq)
-                    _sync_ui_fence(main_hwnd, pre_wait_sec=0.072)
-
-                stream_trace.append(
-                    {
-                        "index": idx + 1,
-                        "comment": net.get("comment", ""),
-                        "mode": "element_by_element",
-                        "elements": len(elem_clips),
-                        "net_max_y": net_max_y,
-                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                    }
-                )
+            _sync_ui_fence(main_hwnd, pre_wait_sec=0.025)
+            stream_trace = _stream_networks_at_current_header(
+                main_hwnd,
+                fmt_ld,
+                networks,
+                element_delay_sec=element_delay_sec,
+                network_delay_sec=network_delay_sec,
+                system_axis=system_axis,
+                max_cond_w=max_cond_w,
+            )
 
             if save_after:
                 _send_vk_chord([0x11, ord("S")])
@@ -1149,19 +1170,17 @@ def live_paste_ladder(
             pasted = True
         elif auto_paste and target_win is not None and stream_networks:
             main_hwnd = target_win["hwnd"]
-            # Pre-encode all individual networks BEFORE touching UI for minimum wall-clock latency
             per_net_payloads = [
                 encode_ld_clipboard([net], system_axis=system_axis, max_cond_w=max_cond_w)
                 for net in networks
             ]
-            # Activate & maximize once upfront
             _activate_and_send_keys(main_hwnd, [], maximize=maximize, settle_sec=0.04, final_wait_sec=0.05)
             view_rect = _find_active_mdi_view_rect(main_hwnd)
 
             for idx, (net, net_payload) in enumerate(zip(networks, per_net_payloads)):
                 t0 = time.perf_counter()
                 click_xy = _select_next_anchor_header(view_rect, first_network=(idx == 0))
-                _paste_clip_reliable(main_hwnd, fmt_ld, net_payload, wait_sec=max(0.22, float(network_delay_sec)))
+                _paste_clip_reliable(main_hwnd, fmt_ld, net_payload, wait_sec=max(0.44, float(network_delay_sec)))
                 stream_trace.append(
                     {
                         "index": idx + 1,
@@ -1307,6 +1326,8 @@ def import_gvt_csv_live(
     import tempfile
 
     t0 = time.perf_counter()
+    if csv_path is None and isinstance(variables, (str, Path)):
+        csv_path, variables = variables, None
     if csv_path is None:
         if not variables:
             raise ValueError("Provide either variables or csv_path")
@@ -1654,6 +1675,7 @@ class _ProjectTreeSession:
         self.u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         self.u32.SendMessageW.restype = ctypes.c_ssize_t
         self.u32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        self.u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         self.k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         self.k32.OpenProcess.restype = wintypes.HANDLE
         self.k32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -1753,9 +1775,11 @@ class _ProjectTreeSession:
     def item_screen_center(self, hi: int) -> tuple[int, int]:
         from ctypes import wintypes
 
+        self.u32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         self.u32.SendMessageW(self.tree_hwnd, 0x1114, 0, hi)  # TVM_ENSUREVISIBLE
         self.u32.SendMessageW(self.tree_hwnd, 0x110B, 9, hi)  # TVM_SELECTITEM (TVGN_CARET)
-        _sync_ui_fence(self.main_hwnd, pre_wait_sec=0.02, passes=1)
+        self.u32.SendMessageW(self.tree_hwnd, 0x0114, 6, 0)   # WM_HSCROLL -> SB_LEFT (prevent clipped x)
+        _sync_ui_fence(self.main_hwnd, pre_wait_sec=0.025, passes=1)
         wcnt, rcnt = ctypes.c_size_t(0), ctypes.c_size_t(0)
         rc_in = wintypes.RECT(hi & 0xFFFFFFFF, 0, 0, 0)
         self.k32.WriteProcessMemory(self.hproc, self.rmem, ctypes.byref(rc_in), ctypes.sizeof(rc_in), ctypes.byref(wcnt))
@@ -1764,10 +1788,38 @@ class _ProjectTreeSession:
             raise RuntimeError(f"TVM_GETITEMRECT failed for tree item hitem={hi}")
         rc_out = wintypes.RECT()
         self.k32.ReadProcessMemory(self.hproc, self.rmem, ctypes.byref(rc_out), ctypes.sizeof(rc_out), ctypes.byref(rcnt))
+        crc = wintypes.RECT()
+        self.u32.GetClientRect(self.tree_hwnd, ctypes.byref(crc))
+        # If item sits at the very bottom edge of the tree client area, nudge down 2 lines so clicks never hit the HScrollBar
+        if rc_out.bottom >= crc.bottom - 4:
+            self.u32.SendMessageW(self.tree_hwnd, 0x0115, 1, 0)  # WM_VSCROLL -> SB_LINEDOWN
+            self.u32.SendMessageW(self.tree_hwnd, 0x0115, 1, 0)
+            _sync_ui_fence(self.main_hwnd, pre_wait_sec=0.025, passes=1)
+            self.k32.WriteProcessMemory(self.hproc, self.rmem, ctypes.byref(rc_in), ctypes.sizeof(rc_in), ctypes.byref(wcnt))
+            if self.u32.SendMessageW(self.tree_hwnd, 0x1104, 1, self.rmem):
+                self.k32.ReadProcessMemory(self.hproc, self.rmem, ctypes.byref(rc_out), ctypes.sizeof(rc_out), ctypes.byref(rcnt))
+        trc = wintypes.RECT()
+        self.u32.GetWindowRect(self.tree_hwnd, ctypes.byref(trc))
         pt0 = wintypes.POINT(0, 0)
         self.u32.ClientToScreen(self.tree_hwnd, ctypes.byref(pt0))
-        cx = pt0.x + int(round(((rc_out.left + rc_out.right) / 2.0) * self.scale_x))
-        cy = pt0.y + int(round(((rc_out.top + rc_out.bottom) / 2.0) * self.scale_y))
+        sb_pad_x = max(36, int(round(32 * self.scale_x)))
+        sb_pad_y = max(36, int(round(32 * self.scale_y)))
+        # Never clamp y onto a wrong row! If the item sits in the bottom scrollbar margin, scroll the tree down
+        # and re-read TVM_GETITEMRECT until the real row center is strictly above the horizontal scrollbar.
+        for _ in range(5):
+            raw_y = pt0.y + int(round(((rc_out.top + rc_out.bottom) / 2.0) * self.scale_y))
+            if raw_y <= int(trc.bottom) - sb_pad_y:
+                break
+            self.u32.SendMessageW(self.tree_hwnd, 0x0115, 1, 0)  # WM_VSCROLL -> SB_LINEDOWN
+            self.u32.SendMessageW(self.tree_hwnd, 0x0115, 1, 0)
+            _sync_ui_fence(self.main_hwnd, pre_wait_sec=0.025, passes=1)
+            self.k32.WriteProcessMemory(self.hproc, self.rmem, ctypes.byref(rc_in), ctypes.sizeof(rc_in), ctypes.byref(wcnt))
+            if self.u32.SendMessageW(self.tree_hwnd, 0x1104, 1, self.rmem):
+                self.k32.ReadProcessMemory(self.hproc, self.rmem, ctypes.byref(rc_out), ctypes.sizeof(rc_out), ctypes.byref(rcnt))
+        raw_x = pt0.x + int(round((rc_out.left + min(24, max(8, (rc_out.right - rc_out.left) // 4))) * self.scale_x))
+        raw_y = pt0.y + int(round(((rc_out.top + rc_out.bottom) / 2.0) * self.scale_y))
+        cx = max(int(trc.left) + 20, min(int(trc.right) - sb_pad_x, raw_x))
+        cy = max(int(trc.top) + 10, min(int(trc.bottom) - 10, raw_y))
         return (cx, cy)
 
     def right_click_item(self, name: str, *, parent_name: str | None = None) -> tuple[int, str, str, list[int]]:
@@ -1776,9 +1828,9 @@ class _ProjectTreeSession:
             raise LookupError(f"Tree item {name!r} not found (parent={parent_name!r})")
         cx, cy = self.item_screen_center(hi)
         _mouse_click_screen(cx, cy)
-        _sync_ui_fence(self.main_hwnd, pre_wait_sec=0.02, passes=1)
+        _sync_ui_fence(self.main_hwnd, pre_wait_sec=0.03, passes=1)
         _mouse_right_click_screen(cx, cy)
-        return _find_process_popup(self.main_hwnd, self.pid, cls_contains=":800:", timeout_sec=2.0)
+        return _find_process_popup(self.main_hwnd, self.pid, cls_contains="Afx:", timeout_sec=2.5)
 
 
 def _get_window_title(hwnd: int) -> str:
@@ -1800,6 +1852,50 @@ def list_project_tree_items(
         return tree.list_items(parent_name=parent_name)
 
 
+def _tab_is_active(hwnd: int, name: str) -> bool:
+    title = _get_window_title(hwnd)
+    return (f"[{name}]" in title) or (f"[{name} *]" in title)
+
+
+def _activate_open_mdi_tab(main_hwnd: int, name: str) -> bool:
+    """Instantly activate an already-open AutoShop MDI child tab via Win32 WM_MDIACTIVATE (<2ms)."""
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+
+    mdi_client = 0
+
+    def _find_mdi(ch, _):
+        nonlocal mdi_client
+        cbuf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(ch, cbuf, 64)
+        if cbuf.value == "MDIClient":
+            mdi_client = int(ch)
+            return False
+        return True
+
+    user32.EnumChildWindows(main_hwnd, WNDENUMPROC(_find_mdi), 0)
+    if not mdi_client:
+        return False
+
+    child = int(user32.GetWindow(mdi_client, 5) or 0)  # GW_CHILD
+    while child:
+        ctitle = _get_window_title(child).strip()
+        if ctitle == name or ctitle == f"{name} *":
+            user32.SendMessageW(mdi_client, 0x0222, child, 0)  # WM_MDIACTIVATE
+            _sync_ui_fence(main_hwnd, pre_wait_sec=0.03)
+            return _tab_is_active(main_hwnd, name)
+        child = int(user32.GetWindow(child, 2) or 0)  # GW_HWNDNEXT
+    return False
+
+
 def open_project_tree_item_live(
     name: str,
     *,
@@ -1807,31 +1903,45 @@ def open_project_tree_item_live(
     title_contains: str = "",
     maximize: bool = True,
 ) -> dict[str, Any]:
-    """Open any POU, GVT, FB, FC, or Axis tab inside the open AutoShop window by exact tree name."""
+    """Open or activate any POU, GVT, FB, FC, or Axis tab inside the open AutoShop window cleanly."""
     t0 = time.perf_counter()
     win = _select_target_autoshop(title_contains)
     hwnd, pid = win["hwnd"], win["pid"]
     _activate_and_send_keys(hwnd, [], maximize=maximize, settle_sec=0.03, final_wait_sec=0.04)
 
-    if f"[{name}]" in _get_window_title(hwnd):
+    if _tab_is_active(hwnd, name):
         return {"name": name, "already_active": True, "title": _get_window_title(hwnd), "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
 
+    # Fast path (<2ms): activate already-open MDI tab directly via WM_MDIACTIVATE (immune to tree scroll/collapse)
+    if _activate_open_mdi_tab(hwnd, name):
+        return {"name": name, "already_active": False, "method": "mdi_activate", "title": _get_window_title(hwnd), "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+
+    # Otherwise open from '工程管理' tree (retry once in case first double-click toggled child expansion)
     with _ProjectTreeSession(hwnd, pid) as tree:
         hi = tree.find_item(name, parent_name=parent_name)
         if not hi:
             raise LookupError(f"Tree item {name!r} not found (parent={parent_name!r})")
-        cx, cy = tree.item_screen_center(hi)
-        _mouse_double_click_screen(cx, cy)
+        for _attempt in range(2):
+            cx, cy = tree.item_screen_center(hi)
+            _mouse_double_click_screen(cx, cy)
+            deadline = time.perf_counter() + 1.4
+            while time.perf_counter() < deadline:
+                if _tab_is_active(hwnd, name):
+                    break
+                time.sleep(0.025)
+            if _tab_is_active(hwnd, name) or _activate_open_mdi_tab(hwnd, name):
+                break
 
-    deadline = time.perf_counter() + 2.0
-    while time.perf_counter() < deadline:
-        if f"[{name}]" in _get_window_title(hwnd):
-            break
-        time.sleep(0.025)
-    _sync_ui_fence(hwnd, pre_wait_sec=0.02)
+    if not _tab_is_active(hwnd, name):
+        raise RuntimeError(
+            f"Safety abort: failed to activate AutoShop tab {name!r} (active title={_get_window_title(hwnd)!r}). "
+            "Refusing to write into wrong tab."
+        )
+    _sync_ui_fence(hwnd, pre_wait_sec=0.03)
     return {
         "name": name,
         "already_active": False,
+        "method": "tree_open",
         "title": _get_window_title(hwnd),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
@@ -2078,4 +2188,704 @@ def save_and_compile_live(
         "compiled": compile_f7,
         "title": _get_window_title(hwnd),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
+def _resolve_open_project_dir(title_contains: str = "", project_dir: Path | str | None = None) -> Path:
+    """Resolve the disk folder of the currently open AutoShop project directly from window title."""
+    if project_dir is not None:
+        return Path(project_dir).resolve()
+    win = _select_target_autoshop(title_contains)
+    title = win["title"]
+    # Title format: "AutoShop V4.12.0.3  E:\path\to\Project - [TAB]"
+    left = title.split(" - [", 1)[0]
+    for marker in ("  ", " "):
+        if marker in left:
+            cand = left.split(marker, 2)[-1].strip()
+            if len(cand) >= 3 and cand[1:3] in (":\\", ":/"):
+                p = Path(cand)
+                if p.is_dir():
+                    return p
+    raise RuntimeError(f"Could not resolve open project folder from AutoShop title: {title!r}")
+
+
+def upsert_gvt_csv_live(
+    table_name: str,
+    new_variables: list[dict[str, Any] | tuple[Any, ...]],
+    *,
+    project_dir: Path | str | None = None,
+    title_contains: str = "",
+    maximize: bool = True,
+    save_after: bool = True,
+    check_comment: bool = True,
+) -> dict[str, Any]:
+    """Read existing <table_name>.gvt from disk (<1ms), merge/upsert new_variables, and native-CSV import in ~0.5s."""
+    from .standard_blocks import read_gvt_variables
+
+    proj = _resolve_open_project_dir(title_contains=title_contains, project_dir=project_dir)
+    gvt_path = proj / f"{table_name}.gvt"
+    merged: list[dict[str, Any]] = []
+    by_name: dict[str, int] = {}
+    if gvt_path.is_file():
+        for existing in read_gvt_variables(gvt_path):
+            by_name[existing["name"]] = len(merged)
+            merged.append(existing)
+    for item in new_variables:
+        if isinstance(item, dict):
+            nm = str(item["name"]).strip()
+            entry = dict(item)
+        else:
+            r = _normalize_gvt_row(item, check_comment=check_comment)
+            nm = r[0]
+            entry = {
+                "name": r[0],
+                "type": r[1],
+                "initial": r[2],
+                "retain": r[4] == "保持",
+                "scope": r[5],
+                "comment": r[6],
+                "address": r[7],
+            }
+        if nm in by_name:
+            merged[by_name[nm]] = entry
+        else:
+            by_name[nm] = len(merged)
+            merged.append(entry)
+
+    open_project_tree_item_live(table_name, parent_name="全局变量", title_contains=title_contains, maximize=maximize)
+    res = import_gvt_csv_live(
+        merged,
+        title_contains=title_contains,
+        maximize=maximize,
+        save_after=save_after,
+        check_comment=check_comment,
+    )
+    res["table_name"] = table_name
+    res["total_rows"] = len(merged)
+    res["upserted"] = len(new_variables)
+    return res
+
+
+def _import_fe_archive_live(
+    fe_path: Path | str,
+    *,
+    tree_node: str,
+    menu_ratio: float,
+    overwrite: bool = True,
+    title_contains: str = "",
+    maximize: bool = True,
+    save_after: bool = True,
+) -> dict[str, Any]:
+    """Zero-restart import of an AutoShop native exported `.fe` FB/FC archive via tree right-click."""
+    from ctypes import wintypes
+
+    t0 = time.perf_counter()
+    target_fe = Path(fe_path).resolve()
+    if not target_fe.is_file():
+        raise FileNotFoundError(f"AutoShop .fe library file not found: {target_fe}")
+
+    win = _select_target_autoshop(title_contains)
+    main_hwnd, pid = win["hwnd"], win["pid"]
+    _activate_and_send_keys(main_hwnd, [], maximize=maximize, settle_sec=0.03, final_wait_sec=0.04)
+
+    with _ProjectTreeSession(main_hwnd, pid) as tree:
+        before = tree.children_of(tree_node)
+        _mhw, _cls, _ttl, mrc = tree.right_click_item(tree_node)
+        _mouse_click_screen((mrc[0] + mrc[2]) // 2, mrc[1] + int((mrc[3] - mrc[1]) * menu_ratio))
+
+    open_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="打开", timeout_sec=4.0)
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetDlgItem.restype = wintypes.HWND
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+    edit_hwnd = 0
+
+    def _find_edit(ch, _):
+        nonlocal edit_hwnd
+        cbuf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(ch, cbuf, 64)
+        if cbuf.value == "Edit":
+            pbuf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(user32.GetParent(ch), pbuf, 64)
+            if pbuf.value == "ComboBox" or edit_hwnd == 0:
+                edit_hwnd = int(ch)
+                if pbuf.value == "ComboBox":
+                    return False
+        return True
+
+    user32.EnumChildWindows(open_dlg, WNDENUMPROC(_find_edit), 0)
+    if not edit_hwnd:
+        raise RuntimeError(f"Could not locate filename Edit control in {tree_node} Open dialog")
+    pbuf = ctypes.create_unicode_buffer(str(target_fe))
+    user32.SendMessageW(edit_hwnd, 0x000C, 0, ctypes.addressof(pbuf))
+    user32.PostMessageW(user32.GetDlgItem(open_dlg, 1), 0x00F5, 0, 0)  # IDOK
+
+    # Wait for Open dialog to close
+    for _ in range(100):
+        if not user32.IsWindowVisible(open_dlg):
+            break
+        time.sleep(0.015)
+
+    # Handle optional conflict prompt ('与现有工程冲突，是否覆盖?'):
+    # Note: clicking IDYES(6) cleanly overwrites identical blocks; clicking IDNO(7) creates '_1' duplicates!
+    conflict_handled = False
+    try:
+        sub_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="AutoShop", timeout_sec=1.2)
+        btn_yes = user32.GetDlgItem(sub_dlg, 6)
+        btn_no = user32.GetDlgItem(sub_dlg, 7)
+        if btn_yes:
+            btn = btn_yes if overwrite else (btn_no or btn_yes)
+            user32.PostMessageW(btn, 0x00F5, 0, 0)
+            conflict_handled = True
+        else:
+            # Failure or info message box -> read text and fail clearly if error
+            texts: list[str] = []
+
+            def _read_txt(ch, _):
+                tb = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(ch, tb, 256)
+                if tb.value:
+                    texts.append(tb.value)
+                return True
+
+            user32.EnumChildWindows(sub_dlg, WNDENUMPROC(_read_txt), 0)
+            btn_ok = user32.GetDlgItem(sub_dlg, 2) or user32.GetDlgItem(sub_dlg, 1)
+            if btn_ok:
+                user32.PostMessageW(btn_ok, 0x00F5, 0, 0)
+            joined = " | ".join(texts)
+            if "失败" in joined or "错误" in joined:
+                raise RuntimeError(f"AutoShop rejected {target_fe.name}: {joined}")
+        for _ in range(120):
+            if not user32.IsWindowVisible(sub_dlg):
+                break
+            time.sleep(0.015)
+    except TimeoutError:
+        pass
+
+    _sync_ui_fence(main_hwnd, pre_wait_sec=0.12)
+    if save_after:
+        _send_vk_chord([0x11, ord("S")])
+        _sync_ui_fence(main_hwnd, pre_wait_sec=0.08)
+
+    with _ProjectTreeSession(main_hwnd, pid) as tree:
+        after = tree.children_of(tree_node)
+
+    return {
+        "tree_node": tree_node,
+        "fe_path": str(target_fe),
+        "overwrite": overwrite,
+        "conflict_prompt_handled": conflict_handled,
+        "before_count": len(before),
+        "after_count": len(after),
+        "added": [x for x in after if x not in before],
+        "saved": save_after,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
+def import_fb_live(
+    fe_path: Path | str,
+    *,
+    overwrite: bool = True,
+    title_contains: str = "",
+    maximize: bool = True,
+    save_after: bool = True,
+) -> dict[str, Any]:
+    """Zero-restart import of exported AutoShop `.fe` function block archive via '功能块(FB) -> 右键 -> 导入FB'."""
+    return _import_fe_archive_live(
+        fe_path,
+        tree_node="功能块(FB)",
+        menu_ratio=0.74,
+        overwrite=overwrite,
+        title_contains=title_contains,
+        maximize=maximize,
+        save_after=save_after,
+    )
+
+
+def import_fc_live(
+    fe_path: Path | str,
+    *,
+    overwrite: bool = True,
+    title_contains: str = "",
+    maximize: bool = True,
+    save_after: bool = True,
+) -> dict[str, Any]:
+    """Zero-restart import of exported AutoShop `.fe` function archive via '函数(FC) -> 右键 -> 导入FC'."""
+    return _import_fe_archive_live(
+        fe_path,
+        tree_node="函数(FC)",
+        menu_ratio=0.88,
+        overwrite=overwrite,
+        title_contains=title_contains,
+        maximize=maximize,
+        save_after=save_after,
+    )
+
+
+def import_fbi_csv_live(
+    new_instances: list[dict[str, str] | tuple[str, str, str]] | None = None,
+    *,
+    csv_path: Path | str | None = None,
+    merge_existing: bool = True,
+    project_dir: Path | str | None = None,
+    title_contains: str = "",
+    maximize: bool = True,
+    save_after: bool = True,
+    check_comment: bool = True,
+) -> dict[str, Any]:
+    """Zero-restart add/import FB instances into AutoShop's open '功能块实例' table via native '右键 -> 导入(M)'."""
+    from ctypes import wintypes
+    import tempfile
+    from .standard_blocks import export_fbi_csv, read_fbi_instances
+
+    t0 = time.perf_counter()
+    win = _select_target_autoshop(title_contains)
+    main_hwnd = win["hwnd"]
+
+    if csv_path is None:
+        if not new_instances:
+            raise ValueError("Provide either new_instances or csv_path")
+        merged: list[dict[str, str]] = []
+        by_name: dict[str, int] = {}
+        if merge_existing:
+            proj = _resolve_open_project_dir(title_contains=title_contains, project_dir=project_dir)
+            fbi_file = proj / "功能块实例.fbi"
+            if fbi_file.is_file():
+                for inst in read_fbi_instances(fbi_file):
+                    by_name[inst["name"]] = len(merged)
+                    merged.append(inst)
+        for item in new_instances:
+            if isinstance(item, dict):
+                entry = {"name": str(item["name"]).strip(), "type": str(item["type"]).strip(), "comment": str(item.get("comment", ""))}
+            else:
+                entry = {"name": str(item[0]).strip(), "type": str(item[1]).strip(), "comment": str(item[2])}
+            if entry["name"] in by_name:
+                merged[by_name[entry["name"]]] = entry
+            else:
+                by_name[entry["name"]] = len(merged)
+                merged.append(entry)
+        target_csv = Path(tempfile.gettempdir()) / "autoshop_live_fbi_import.csv"
+        export_fbi_csv(merged, target_csv, check_comment=check_comment)
+        total_count = len(merged)
+    else:
+        target_csv = Path(csv_path).resolve()
+        if not target_csv.is_file():
+            raise FileNotFoundError(f"FBI CSV not found: {target_csv}")
+        total_count = None
+
+    open_project_tree_item_live("功能块实例", parent_name="全局变量", title_contains=title_contains, maximize=maximize)
+    vrc = _find_active_mdi_view_rect(main_hwnd)
+    _mouse_right_click_screen(vrc[0] + 240, vrc[1] + 115)
+    menu_hwnd = _find_owned_dialog(main_hwnd, cls_contains="Afx:", timeout_sec=3.0)
+
+    user32 = ctypes.windll.user32
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetDlgItem.restype = wintypes.HWND
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+    mrc = wintypes.RECT()
+    user32.GetWindowRect(menu_hwnd, ctypes.byref(mrc))
+    # 功能块实例 right-click menu: '导入(M)' is 2nd from bottom (ratio 0.885)
+    _mouse_click_screen((mrc.left + mrc.right) // 2, mrc.top + int((mrc.bottom - mrc.top) * 0.885))
+
+    open_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="打开", timeout_sec=4.0)
+    edit_hwnd = 0
+
+    def _find_edit(ch, _):
+        nonlocal edit_hwnd
+        cbuf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(ch, cbuf, 64)
+        if cbuf.value == "Edit":
+            pbuf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(user32.GetParent(ch), pbuf, 64)
+            if pbuf.value == "ComboBox" or edit_hwnd == 0:
+                edit_hwnd = int(ch)
+                if pbuf.value == "ComboBox":
+                    return False
+        return True
+
+    user32.EnumChildWindows(open_dlg, WNDENUMPROC(_find_edit), 0)
+    if not edit_hwnd:
+        raise RuntimeError("Could not find filename Edit control in 功能块实例 Open dialog")
+    pbuf = ctypes.create_unicode_buffer(str(target_csv))
+    user32.SendMessageW(edit_hwnd, 0x000C, 0, ctypes.addressof(pbuf))
+    user32.PostMessageW(user32.GetDlgItem(open_dlg, 1), 0x00F5, 0, 0)
+
+    first_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="AutoShop", timeout_sec=4.0)
+    btn_yes = user32.GetDlgItem(first_dlg, 6)
+    if btn_yes:
+        user32.PostMessageW(btn_yes, 0x00F5, 0, 0)
+        for _ in range(100):
+            if not user32.IsWindowVisible(first_dlg):
+                break
+            time.sleep(0.015)
+        done_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="AutoShop", timeout_sec=5.0)
+        btn_ok = user32.GetDlgItem(done_dlg, 2) or user32.GetDlgItem(done_dlg, 1)
+        if btn_ok:
+            user32.PostMessageW(btn_ok, 0x00F5, 0, 0)
+            for _ in range(100):
+                if not user32.IsWindowVisible(done_dlg):
+                    break
+                time.sleep(0.015)
+    else:
+        btn_ok = user32.GetDlgItem(first_dlg, 2) or user32.GetDlgItem(first_dlg, 1)
+        if btn_ok:
+            user32.PostMessageW(btn_ok, 0x00F5, 0, 0)
+            for _ in range(100):
+                if not user32.IsWindowVisible(first_dlg):
+                    break
+                time.sleep(0.015)
+
+    if save_after:
+        _sync_ui_fence(main_hwnd, pre_wait_sec=0.04)
+        _send_vk_chord([0x11, ord("S")])
+        _sync_ui_fence(main_hwnd, pre_wait_sec=0.08)
+
+    return {
+        "mode": "native_fbi_csv_import",
+        "csv_path": str(target_csv),
+        "total_instances": total_count,
+        "saved": save_after,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
+def _find_blue_focus_cell_top_y(main_hwnd: int, view_rect: tuple[int, int, int, int]) -> int | None:
+    """Locate the top screen-y of AutoShop's active light-blue ladder cell RGB(230, 245, 255) at col 0."""
+    left, top, right, bottom = view_rect
+    scan_top = top + 6
+    scan_bot = bottom - 20
+    scale_x, _ = _get_dpi_scale(main_hwnd)
+    for col_off in (115, 78, 155, 95, 135):
+        cx = left + int(col_off * scale_x)
+        if cx >= right - 40:
+            continue
+        pixels = _scan_vertical_strip_rgb(cx, scan_top, scan_bot)
+        run_start: int | None = None
+        for idx, (r, g, b) in enumerate(pixels):
+            if b >= 248 and g >= 235 and r <= 238 and (b - r) >= 14:
+                if run_start is None:
+                    run_start = scan_top + idx
+                elif (scan_top + idx - run_start) >= 5:
+                    return run_start
+            else:
+                run_start = None
+    return None
+
+
+def _click_header_above_blue_cell(main_hwnd: int, view_rect: tuple[int, int, int, int]) -> bool:
+    """Click the green network header bar immediately above the active blue ladder cell."""
+    left, top, right, bottom = view_rect
+    scan_x = left + int((right - left) * 0.72)
+    scan_top = top + 6
+    scan_bot = bottom - 20
+    y_blue = _find_blue_focus_cell_top_y(main_hwnd, view_rect)
+    if y_blue is None:
+        return False
+    pixels = _scan_vertical_strip_rgb(scan_x, scan_top, scan_bot)
+    bands = _find_header_bands(pixels, scan_top)
+    above = [b for b in bands if b[1] <= y_blue + 10]
+    if not above:
+        return False
+    target_band = above[-1]
+    mid_y = (target_band[0] + target_band[1]) // 2
+    _mouse_click_screen(scan_x, mid_y)
+    _sync_ui_fence(main_hwnd, pre_wait_sec=0.06)
+    return True
+
+
+def _select_nth_network_header(
+    main_hwnd: int,
+    view_rect: tuple[int, int, int, int],
+    network_index_1based: int,
+    *,
+    pou_name: str | None = None,
+    pou_ld_path: Path | None = None,
+) -> None:
+    """Select the exact Nth (1-based) network header bar in whole-network selection mode."""
+    if network_index_1based < 1:
+        raise ValueError("network_index_1based must be >= 1")
+    from ctypes import wintypes
+
+    # Fast native path (<120ms, 100% exact even for unsaved or 200+ network POUs):
+    # 1) Double-click ' 网络N ...' in '工程管理' tree to scroll directly to 网络N (行: hdr_y+1, 列: 1);
+    # 2) Press 1x VK_DOWN (or 1+body_rows//2 when appending) so AutoShop draws its light-blue cell
+    #    RGB(230,245,255) directly beneath the target network's green header bar;
+    # 3) Single-click the green header bar immediately above that blue cell -> whole-network selection!
+    if pou_name:
+        user32 = ctypes.windll.user32
+        pid_dw = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(main_hwnd, ctypes.byref(pid_dw))
+        prefix = f"网络{network_index_1based}"
+        with _ProjectTreeSession(main_hwnd, int(pid_dw.value)) as tree:
+            children = tree.children_of(pou_name)
+            match_child = next(
+                (c for c in children if c.strip() == prefix or c.strip().startswith(prefix + " ")),
+                None,
+            )
+            if match_child is not None:
+                hi = tree.find_item(match_child, parent_name=pou_name)
+                if hi:
+                    cx, cy = tree.item_screen_center(hi)
+                    _mouse_double_click_screen(cx, cy)
+                    _sync_ui_fence(main_hwnd, pre_wait_sec=0.10)
+                    _send_vk_chord([0x28])  # 1x VK_DOWN -> blue cell at 网络N first body row
+                    _sync_ui_fence(main_hwnd, pre_wait_sec=0.08)
+                    if _click_header_above_blue_cell(main_hwnd, view_rect):
+                        return
+
+            # Appending immediately after the last logic network (N == len(children) + 1):
+            # 1) Select the last logic network in full blue via tree double-click + header click;
+            # 2) Use _select_next_anchor_header(first_network=False) to scroll cleanly past its
+            #    blue bottom border and click the exact first green header bar immediately below it!
+            if children and network_index_1based == len(children) + 1:
+                last_child = children[-1]
+                hi_last = tree.find_item(last_child, parent_name=pou_name)
+                if hi_last:
+                    cx, cy = tree.item_screen_center(hi_last)
+                    _mouse_double_click_screen(cx, cy)
+                    _sync_ui_fence(main_hwnd, pre_wait_sec=0.10)
+                    _send_vk_chord([0x28])  # 1x VK_DOWN -> blue cell in last logic network
+                    _sync_ui_fence(main_hwnd, pre_wait_sec=0.08)
+                    if _click_header_above_blue_cell(main_hwnd, view_rect):
+                        _select_next_anchor_header(view_rect, first_network=False)
+                        _sync_ui_fence(main_hwnd, pre_wait_sec=0.06)
+                        return
+
+    left, top, right, bottom = view_rect
+    scan_x = left + int((right - left) * 0.72)
+    scan_top = top + 6
+    scan_bot = bottom - 48
+
+    _mouse_click_screen(scan_x, scan_top + 90)
+    _send_vk_chord([0x11, 0x24])  # Ctrl+Home
+    _sync_ui_fence(main_hwnd, pre_wait_sec=0.06)
+
+    pixels = _scan_vertical_strip_rgb(scan_x, scan_top, scan_bot)
+    bands = _find_header_bands(pixels, scan_top)
+    if not bands:
+        raise RuntimeError("No network header bar found in AutoShop ladder canvas after Ctrl+Home.")
+
+    if len(bands) >= network_index_1based:
+        mid_y = (bands[network_index_1based - 1][0] + bands[network_index_1based - 1][1]) // 2
+        _mouse_click_screen(scan_x, mid_y)
+        _sync_ui_fence(main_hwnd, pre_wait_sec=0.06)
+        return
+
+    mid0 = (bands[0][0] + bands[0][1]) // 2
+    _mouse_click_screen(scan_x, mid0)
+    _sync_ui_fence(main_hwnd, pre_wait_sec=0.05)
+
+    for _ in range(network_index_1based - 1):
+        _select_next_anchor_header(view_rect, first_network=False)
+    _sync_ui_fence(main_hwnd, pre_wait_sec=0.06)
+
+
+def insert_ladder_networks_live(
+    pou_name: str,
+    networks: list[dict],
+    *,
+    before_network_index: int,
+    project_dir: Path | str | None = None,
+    element_delay_sec: float = 0.26,
+    network_delay_sec: float = 0.48,
+    save_after: bool = True,
+    restore_clipboard: bool = True,
+    title_contains: str = "",
+    maximize: bool = True,
+    system_axis: str = "Axis_0",
+    max_cond_w: int = 18,
+) -> dict[str, Any]:
+    """Open pou_name in-app and stream networks strictly ABOVE network #before_network_index (1-based)."""
+    t0 = time.perf_counter()
+    audit_net_widths(pou_name, networks, max_cond_w=max_cond_w)
+    proj = _resolve_open_project_dir(title_contains=title_contains, project_dir=project_dir)
+    ld_path = proj / f"{pou_name}.LD"
+    open_project_tree_item_live(pou_name, parent_name="程序块", title_contains=title_contains, maximize=maximize)
+    win = _select_target_autoshop(title_contains)
+    hwnd = win["hwnd"]
+    user32, _ = _win32_handles()
+    fmt_ld = user32.RegisterClipboardFormatW(LD_CLIP_FORMAT_NAME)
+    saved_text = snapshot_clipboard_text() if restore_clipboard else None
+    try:
+        vrc = _find_active_mdi_view_rect(hwnd)
+        _select_nth_network_header(hwnd, vrc, before_network_index, pou_name=pou_name, pou_ld_path=ld_path)
+        trace = _stream_networks_at_current_header(
+            hwnd,
+            fmt_ld,
+            networks,
+            element_delay_sec=element_delay_sec,
+            network_delay_sec=network_delay_sec,
+            system_axis=system_axis,
+            max_cond_w=max_cond_w,
+        )
+        if save_after:
+            _send_vk_chord([0x11, ord("S")])
+            _sync_ui_fence(hwnd, pre_wait_sec=0.08)
+    finally:
+        if restore_clipboard:
+            restore_clipboard_text(saved_text)
+    return {
+        "pou": pou_name,
+        "action": "insert_before",
+        "before_network_index": before_network_index,
+        "networks": len(networks),
+        "saved": save_after,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "stream_trace": trace,
+    }
+
+
+def append_ladder_networks_live(
+    pou_name: str,
+    networks: list[dict],
+    *,
+    project_dir: Path | str | None = None,
+    element_delay_sec: float = 0.26,
+    network_delay_sec: float = 0.48,
+    save_after: bool = True,
+    restore_clipboard: bool = True,
+    title_contains: str = "",
+    maximize: bool = True,
+    system_axis: str = "Axis_0",
+    max_cond_w: int = 18,
+) -> dict[str, Any]:
+    """Open pou_name in-app and append networks cleanly after its last logic network (preserving all trailing empty nets)."""
+    proj = _resolve_open_project_dir(title_contains=title_contains, project_dir=project_dir)
+    ld_path = proj / f"{pou_name}.LD"
+    logic_count = 0
+    if ld_path.is_file():
+        for _ni, cmt, ops in nh.nets(ld_path):
+            if ops or cmt != "网络注释":
+                logic_count += 1
+    return insert_ladder_networks_live(
+        pou_name,
+        networks,
+        before_network_index=logic_count + 1,
+        project_dir=proj,
+        element_delay_sec=element_delay_sec,
+        network_delay_sec=network_delay_sec,
+        save_after=save_after,
+        restore_clipboard=restore_clipboard,
+        title_contains=title_contains,
+        maximize=maximize,
+        system_axis=system_axis,
+        max_cond_w=max_cond_w,
+    )
+
+
+def delete_ladder_networks_live(
+    pou_name: str,
+    start_network_index: int,
+    count: int = 1,
+    *,
+    project_dir: Path | str | None = None,
+    save_after: bool = True,
+    restore_clipboard: bool = True,
+    title_contains: str = "",
+    maximize: bool = True,
+) -> dict[str, Any]:
+    """Open pou_name in-app and cleanly remove `count` whole networks starting at 1-based `start_network_index` via Ctrl+X."""
+    if start_network_index < 1 or count < 1:
+        raise ValueError("start_network_index and count must be >= 1")
+    t0 = time.perf_counter()
+    proj = _resolve_open_project_dir(title_contains=title_contains, project_dir=project_dir)
+    ld_path = proj / f"{pou_name}.LD"
+    open_project_tree_item_live(pou_name, parent_name="程序块", title_contains=title_contains, maximize=maximize)
+    win = _select_target_autoshop(title_contains)
+    hwnd = win["hwnd"]
+    saved_text = snapshot_clipboard_text() if restore_clipboard else None
+    try:
+        vrc = _find_active_mdi_view_rect(hwnd)
+        for _ in range(count):
+            _select_nth_network_header(hwnd, vrc, start_network_index, pou_name=pou_name, pou_ld_path=ld_path)
+            _send_vk_chord([0x11, ord("X")])  # Ctrl+X cleanly deletes the whole selected network in AutoShop
+            _sync_ui_fence(hwnd, pre_wait_sec=0.10)
+        if save_after:
+            _send_vk_chord([0x11, ord("S")])
+            _sync_ui_fence(hwnd, pre_wait_sec=0.10)
+    finally:
+        if restore_clipboard:
+            restore_clipboard_text(saved_text)
+    return {
+        "pou": pou_name,
+        "action": "delete",
+        "start_network_index": start_network_index,
+        "count": count,
+        "saved": save_after,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
+def replace_ladder_network_live(
+    pou_name: str,
+    network_index: int,
+    new_network: dict,
+    *,
+    project_dir: Path | str | None = None,
+    element_delay_sec: float = 0.26,
+    network_delay_sec: float = 0.48,
+    save_after: bool = True,
+    restore_clipboard: bool = True,
+    title_contains: str = "",
+    maximize: bool = True,
+    system_axis: str = "Axis_0",
+    max_cond_w: int = 18,
+) -> dict[str, Any]:
+    """Open pou_name in-app, replace network #network_index (1-based) in place (zero double-coils, preserves empty nets)."""
+    t0 = time.perf_counter()
+    audit_net_widths(pou_name, [new_network], max_cond_w=max_cond_w)
+    proj = _resolve_open_project_dir(title_contains=title_contains, project_dir=project_dir)
+    ld_path = proj / f"{pou_name}.LD"
+    open_project_tree_item_live(pou_name, parent_name="程序块", title_contains=title_contains, maximize=maximize)
+    win = _select_target_autoshop(title_contains)
+    hwnd = win["hwnd"]
+    user32, _ = _win32_handles()
+    fmt_ld = user32.RegisterClipboardFormatW(LD_CLIP_FORMAT_NAME)
+    saved_text = snapshot_clipboard_text() if restore_clipboard else None
+    try:
+        vrc = _find_active_mdi_view_rect(hwnd)
+        _select_nth_network_header(hwnd, vrc, network_index, pou_name=pou_name, pou_ld_path=ld_path)
+        _send_vk_chord([0x11, ord("X")])  # Ctrl+X cleanly deletes the whole selected network in AutoShop
+        _sync_ui_fence(hwnd, pre_wait_sec=0.12)
+        _select_nth_network_header(hwnd, vrc, network_index, pou_name=pou_name)
+        trace = _stream_networks_at_current_header(
+            hwnd,
+            fmt_ld,
+            [new_network],
+            element_delay_sec=element_delay_sec,
+            network_delay_sec=network_delay_sec,
+            system_axis=system_axis,
+            max_cond_w=max_cond_w,
+        )
+        if save_after:
+            _send_vk_chord([0x11, ord("S")])
+            _sync_ui_fence(hwnd, pre_wait_sec=0.08)
+    finally:
+        if restore_clipboard:
+            restore_clipboard_text(saved_text)
+    return {
+        "pou": pou_name,
+        "action": "replace",
+        "network_index": network_index,
+        "saved": save_after,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "stream_trace": trace,
     }

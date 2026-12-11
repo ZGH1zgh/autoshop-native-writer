@@ -9,13 +9,14 @@
 ## 核心特性
 
 1. **完整原生二进制写入能力（`autoshop_writer`）**：
-   - **梯形图（`.LD`）**：支持常开/常闭/上升沿/下降沿触点、比较指令、普通指令、串并联分支（`rungs` / `prefix` / `alternatives` / `bypass` / `suffix` / `group` / `sections`）、标准定时器块（`TON` / `TOF` / `TONR`）以及图形化 `CALL_FB` / `CALL_FC` 调用，内置列宽防截断检查（`audit_net_widths`）。
+   - **梯形图（`.LD`）**：支持常开/常闭/上升沿/下降沿触点、比较指令、普通指令、串并联分支（`rungs` / `prefix` / `alternatives` / `alternatives+rungs/group` 并联公因式分支 / `bypass` / `suffix` / `group` / `sections`）、标准定时器块（`TON` / `TOF` / `TONR`）、13 种原生 Easy521 PLCopen `mc_block()` 指令以及图形化 `CALL_FB` / `CALL_FC` 调用，内置列宽防截断检查（`audit_net_widths`）与未知键名严格拦截。
+   - **一键标准对象网络与表读写（`autoshop_writer.standard_blocks`）**：内置 `build_standard_axis_networks`（16 网）、`build_standard_cylinder_networks`（单阀 4 网）、`build_double_valve_cylinder_networks`（双阀 4 网）、`build_production_stats_network`（日周月产量良率统计）、`build_io_mapping_networks`、`build_signal_tower_network`，以及工程打开状态下 `<1ms` 无锁磁盘读回 `read_gvt_variables` / `read_fbi_instances` / `export_fbi_csv`。
    - **全局变量表（`.gvt`）**：支持标量、结构体、基础数组、结构体数组、掉电保持（`RETAIN`）及带逐点中文注释的结构体展开初值，并在写入时拦截 AutoShop 禁忌半角分隔符（`()`、`[]`、`,`、`:=`）。
    - **结构体（`.stru`）**：支持标准 8 点 IO 状态结构体及任意自定义结构体。
    - **原生功能块（`.FB`）与函数（`.FC`）**：支持零修改复用模板标准块（附 SHA-256 校验），也支持从零生成自定义 `.FB` / `.FC`（变量声明区 + 内部梯形图）及 `功能块实例.fbi`。
    - **工程树、元数据与归档容器**：自动维护 `folder.txt`（UTF-8 + CRLF，支持中文分级目录）、`.hcp` XML 加解密登记（自动分配 `file id`、`POUID`、`MaxFileID`、`MaxSubID`）及 `.hcpp` 容器同步重建与 `byte-identical` 逐字节往返校验。
-2. **随仓自带两套验证模板（`templates/`）**：
-   - `templates/easy521-standard-plc/`：Easy521-0808TN 标准小型 PLC 工程模板（81 个干净源文件 + 原厂 `PLC.hcpp`，包含 `axisControl.FB`、`collectAxisAlarm.FB`、`singleValveCylinder.FB`、`doubleValveCylinder.FB`、`mapDigitalInputGroup.FB`、`mapDigitalOutputGroup.FB`、`productionStatistics.FB`、`signalTower.FC` 与 6 个标准结构体）。
+2. **随仓自带两套验证模板与标准 `.fe` 库包（`templates/`）**：
+   - `templates/easy521-standard-plc/`：Easy521-0808TN 标准小型 PLC 工程模板（包含 `axisControl.FB`、`collectAxisAlarm.FB`、`singleValveCylinder.FB`、`doubleValveCylinder.FB`、`mapDigitalInputGroup.FB`、`mapDigitalOutputGroup.FB`、`productionStatistics.FB`、`signalTower.FC` 与 6 个标准结构体），并随附原厂可零重启导入的 `fe-libs/常用FB块-v1.0.fe` 与 `fe-libs/三色灯-v1.0.fe`（`get_standard_fe_paths()`）。
    - `templates/reference/`：从零生成工程所需的空白原生底座（`blank-easy521/`、`blank-easy521-seed.hcpp`、`io-records/`、`fb-format/`、`gl20-input-format.data`）。
 3. **自定义模板即插即用（BYOT）与通用 Agent Skill**：
    - 根目录内置通用开源 [SKILL.md](SKILL.md)，支持作为独立 AI Agent Skill 直接安装使用；
@@ -23,8 +24,10 @@
    - `AutoShopProjectBuilder` 支持 `显式参数 > 环境变量 / autoshop.template.json > 内置默认` 三层模板覆盖，支持直接传入 `.hcpp` 或其他汇川机型空白工程作为底座（详见 [自定义模板接入指南](docs/自定义模板接入指南.md)）。
 4. **原生二进制静态质检（`autoshop_writer.auditor` / `tools/audit_project.py`）**：
    - 三态退出码（`0` 通过 / `1` 检出高危违规 / `2` 解析失败），检查 `.hcp` 解码、`.hcpp` 完整性与同步、`.gvt`/`.stru`/`.LD` 注释完整率与禁忌符、物理点 `X/Y` 隔离、双 `OUT` 线圈写冲突、`MPS/MPP` 平衡、浮点精确相等告警等。
-5. **实时剪贴板热粘贴（Mode 2）与原地增量修改（不再每次小改动重造一版）**：
-   - **`autoshop_writer.clipboard_live` / `tools/live_paste.py`**：支持向**已打开的 AutoShop V4.12 工程**实时直贴梯形图网络（原生 `LD Clip Format V3`，含图形 FB/FC、`TONR` 与并联分支）及全局变量行（原生 `H530 UDV Clip Format`），默认 Mode 2 自动核对 `AutoShop.exe` 窗口、发送 `Ctrl+V`（可选 `--compile` 触发 `F7`）并自动恢复原剪贴板，也支持 `--clipboard-only` 零抢焦点备贴；
+5. **全链路零重启实时开发（Mode A / Mode 2）与原地增量修改（不再每次小改动重造一版）**：
+   - **`autoshop_writer.clipboard_live` / `tools/live_paste.py`**：支持向**已打开的 AutoShop V4.12 工程**零重启完成全套开发与二次增改：
+     - **零重启工程操控**：`add_motion_axis_live`、`import_fb_live` / `import_fc_live`（1 秒导入 `.fe` 标准块及依赖结构体，冲突自动覆盖不产 `_1` 副本）、`import_fbi_csv_live`、`upsert_gvt_csv_live`（支持结构体 `RETAIN` 成员子行合并导入）、`create_gvt_live`、`create_subroutine_live`、`open_project_tree_item_live`（`WM_MDIACTIVATE <2ms` 切页 + 标题强校验）、`save_and_compile_live`；
+     - **可视化逐元素写入与原地增删改**：`live_paste_ladder(..., stream_elements=True, element_delay_sec=0.26, network_delay_sec=0.48)` + `insert_ladder_networks_live` / `append_ladder_networks_live` / `replace_ladder_network_live` / `delete_ladder_networks_live`（左侧树直跳 + 蓝色焦点格定位网络头 + `Ctrl+X` 删整网，严格保留尾部空网络、零多余横线、自动还原原剪贴板）；
    - **`AutoShopProjectPatcher` / `tools/patch_project.py`**：针对已有关闭工程做单文件原地增量修改（增改单个 `.LD`/`.gvt`/`.FB`/`.FC`/`.stru`/注释），未动到的全部文件逐字节保留，内置 `.autoshop_backups/` 快照与一键 `rollback_last_patch`。
 
 ---
@@ -39,7 +42,8 @@ autoshop-native-writer/
 │   ├── __init__.py                   # 统一导出高阶 API、模板扫描与底层模块
 │   ├── project_writer.py             # 高阶编排器 AutoShopProjectBuilder（支持 BYOT 三层覆盖）
 │   ├── project_patcher.py            # 原地增量补丁器 AutoShopProjectPatcher 与一键回滚
-│   ├── clipboard_live.py             # Mode 2 原生剪贴板热粘贴引擎（LD Clip Format V3 / H530 UDV）
+│   ├── clipboard_live.py             # 全链路零重启 IDE 操控、CSV/FE 导入与实时流式写入引擎
+│   ├── standard_blocks.py            # 一键标准轴/单双阀气缸/产量统计/三色灯生成器与无锁磁盘读回
 │   ├── template_inspector.py         # 任意模板目录 / .hcpp 接口自动扫描器
 │   ├── native_ld.py                  # .LD / .FB 变量编解码与梯形图布局引擎
 │   ├── native_helpers.py             # 原生读回、.hcp 加解密、图形 FB/FC 调用
@@ -166,7 +170,9 @@ print(summary)
 
 ## 使用边界与声明
 
-- 已实测基线为 **AutoShop V4.12.0.3** + **Easy521-0808TN**（`GCMModal=H6UA8`）：`examples/01_build_io_demo.py`（本体与扩展 IO）与 `examples/02_build_custom_fb_fc_project.py`（标准块复用 + 自定义 `.FB`/`.FC`/`.stru`/`.gvt`/`.fbi`/`TONR`）均已直接打开并一次通过 AutoShop V4.12.0.3 `F7` 全部编译（示例 02 实测 `0` 错误、`615` 步，正常产出 `Output.prg` / `userprog.prg` / `il_log.log`）。切换其他控制器型号或软件大版本时，请先在独立副本上通过 `F7` 全部编译与离线仿真验证。
+- 已实测基线为 **AutoShop V4.12.0.3** + **Easy521-0808TN**（`GCMModal=H6UA8`）：
+  - 离线整包示例 `examples/01_build_io_demo.py` 与 `examples/02_build_custom_fb_fc_project.py` 均一次通过 AutoShop V4.12.0.3 `F7` 全部编译（`0` 错误）；
+  - 全链路零重启实机压测（3 轴 + 3 单阀缸 + 1 双阀缸 + 三色灯 + 产量统计，17 个 POU / 124 条逻辑网 / 11,331 步）：从零 9 POU 慢速逐元素演示 `75.6s`、二次扩充（+1 轴 +2 气缸 + 产量统计）`55.9s`、三次客户增改（+1 轴 +1 双阀气缸）`42.4s`，全程 `F7` `0` 错误、`0` 逻辑警告、`0` 多余横线、`0` 中间空网；切换其他控制器型号或软件大版本时，请先在独立副本上通过 `F7` 全部编译与离线仿真验证。
 - 静态质检与文件回读通过**不替代** AutoShop 实编（`F7`）、逐拍逻辑审核与现场安全验收。操作前务必先关闭目标工程，避免覆盖磁盘改动；测试期间请勿连接或下载到未确认的实机 PLC。
 
 ## License

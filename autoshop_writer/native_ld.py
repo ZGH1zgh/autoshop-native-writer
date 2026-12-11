@@ -103,9 +103,13 @@ def build_ld(header,networks,*,native_layout=False):
      h=struct.pack('<IIHIIHI4II',ident,8,0,column,yy,0,ident,0,0,0,0,0)
      nodes.append(dict(id=ident,head=h.hex(),type=1,text='',tail=(u32(8)+u32(2)+u32(-1)+u32(0)+u32(9999)).hex(),extra=None))
 
+  _VALID_KEYS={'comment','sections','group','prefix','alternatives','before_bypass','bypass','suffix','result','rungs','parts','blank_row'}
   def render(net,y,col=0,point=0):
    nonlocal step
-   if 'group' in net:
+   bad_keys=set(net.keys())-_VALID_KEYS
+   if bad_keys:
+    raise ValueError(f"Unknown ladder network key(s): {sorted(bad_keys)} (valid keys: {sorted(_VALID_KEYS)})")
+   if 'group' in net and 'alternatives' not in net:
     start_col,start_point=chain(net['prefix'],col,y,point)
     start_index=len(nodes)
     for section in net['group']:
@@ -144,13 +148,31 @@ def build_ld(header,networks,*,native_layout=False):
       mark_fanout(start_index,left,xx)
      return yy
     y=paths(tails,start_col,y,start_point)
-    results=net['result'] if isinstance(net['result'],list) else [net['result']]
-    output_rows=set()
     def vertical(column,top,bottom):
+     occupied={n['id'] for n in nodes}
      for branch_y in range(top+2,bottom-2,2):
       ident=branch_y*100+column
+      if ident in occupied:
+       continue
       h=struct.pack('<IIHIIHI4II',ident,8,0,column,branch_y,0,ident,0,0,0,0,0)
       nodes.append(dict(id=ident,head=h.hex(),type=1,text='',tail=(u32(8)+u32(2)+u32(-1)+u32(0)+u32(9999)).hex(),extra=None))
+    if 'rungs' in net or 'group' in net:
+     input_y=y
+     cur_y=first_row
+     start_index=len(nodes)
+     if 'group' in net:
+      for section in net['group']:
+       cur_y=render(section,cur_y,maxcol,join)
+     else:
+      cur_y=render({'rungs':net['rungs']},cur_y,maxcol,join)
+     mark_fanout(start_index,join,maxcol)
+     if input_y>first_row+2:
+      if len([i for i in range(start_index,len(nodes)) if struct.unpack_from('<I',bytes.fromhex(nodes[i]['head']),36)[0]==join and struct.unpack_from('<I',bytes.fromhex(nodes[i]['head']),4)[0] not in (8,11)])==1:
+       branch_mark(start_index)
+      vertical(maxcol,first_row,input_y)
+     return max(input_y,cur_y)
+    results=net['result'] if isinstance(net['result'],list) else [net['result']]
+    output_rows=set()
     bypass=net.get('bypass')
     if bypass:
      join_col=maxcol
