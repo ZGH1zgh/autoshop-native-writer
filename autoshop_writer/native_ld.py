@@ -66,7 +66,7 @@ def build_ld(header,networks,*,native_layout=False):
   def width(part):
    k=part.get('kind',0);words=part['text'].split()
    if native_layout:
-    if k in (0,1,2,6,7):return 1
+    if k in (0,1,2,3,6,7):return 1
     if k in (5,10):return len(words)
    if part['text'] in nativeWidths:return nativeWidths[part['text']]
    cells=lambda word:max(1,min(2,math.ceil(len(word)/14)))
@@ -165,15 +165,23 @@ def build_ld(header,networks,*,native_layout=False):
      maxcol,join=chain(suffix,maxcol,first_row,join)
      branch_mark(first)
      vertical(join_col,first_row,y)
-    for i,op in enumerate(results):
-     output_y=first_row+2*i
-     node(op['kind'],maxcol,output_y,width(op),2,op['text'],0,join)
+    input_y=y
+    result_positions=[]
+    cur_y=first_row
+    for op in results:
+     result_positions.append((cur_y,op))
+     cur_y+=op.get('height',2)
+    last_result_y=result_positions[-1][0] if result_positions else first_row
+    max_wire_y=max(first_row if suffix else input_y-2,last_result_y)
+    for output_y,op in result_positions:
+     h=op.get('height',2)
+     node(op['kind'],maxcol,output_y,width(op),h,op['text'],0,join,op.get('extra'))
      output_rows.add(output_y)
-     if output_y<max(first_row if suffix else y-2,first_row+2*(len(results)-1)):
+     if output_y<max_wire_y:
       branch_mark(len(nodes)-1)
-    y=max(y,first_row+2*len(results))
-    for branch_y in range(first_row+2,y-2,2):
-     if suffix or branch_y in output_rows:
+    y=max(input_y,cur_y)
+    for branch_y in range(first_row+2,max_wire_y,2):
+     if branch_y in output_rows:
       continue
      ident=branch_y*100+maxcol
      h=struct.pack('<IIHIIHI4II',ident,8,0,maxcol,branch_y,0,ident,0,0,0,0,0)

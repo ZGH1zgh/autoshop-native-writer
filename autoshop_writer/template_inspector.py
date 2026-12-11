@@ -212,7 +212,9 @@ def inspect_template(target: Path | str) -> dict:
             for m in c.members:
                 safe = m.name.replace("/", "_").replace("\\", "_")
                 (tmp / safe).write_bytes(m.data)
-            return _inspect_directory(tmp, str(p))
+            info = _inspect_directory(tmp, str(p))
+            info["hcpp"] = {"present": True, "file": p.name, "members": len(c.members), "out_of_sync": []}
+            return info
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     raise FileNotFoundError(f"目标既不是工程目录也不是 .hcpp 文件: {target}")

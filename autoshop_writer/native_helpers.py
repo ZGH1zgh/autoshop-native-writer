@@ -140,7 +140,7 @@ def call(kind, name, inputs, outputs, instance=None, inouts=()):
                            operands=operands, pins=pins))
 
 
-def build_ladders(ld, header, main, routines, system_axis, **layout):
+def build_single_ladder(ld, header, body, system_axis='Axis_0', **layout):
     encode_node = ld.encode_node
 
     def encode_axis_call(node):
@@ -167,7 +167,11 @@ def build_ladders(ld, header, main, routines, system_axis, **layout):
 
     ld.encode_node = encode_axis_call
     try:
-        return {f'{name}.LD': ld.build_ld(header, body, **layout)
-                for name, body in {'MAIN': main, **routines}.items()}
+        return ld.build_ld(header, body, **layout)
     finally:
         ld.encode_node = encode_node
+
+
+def build_ladders(ld, header, main, routines, system_axis, **layout):
+    return {f'{name}.LD': build_single_ladder(ld, header, body, system_axis, **layout)
+            for name, body in {'MAIN': main, **routines}.items()}

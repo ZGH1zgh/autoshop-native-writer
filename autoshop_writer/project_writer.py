@@ -570,7 +570,7 @@ def build_native_fb(
     inner_off = ref.find(b"AutoShop", 8)
     inner_hdr = ref[inner_off : inner_off + 205]
     var_blob = b"".join(ld.encode_var(v) for v in var_defs)
-    ld_body = ld.build_ld(inner_hdr, nets, native_layout=True)
+    ld_body = nh.build_single_ladder(ld, inner_hdr, nets, native_layout=True)
     payload = (
         outer_hdr
         + ld.string(fb_name)
@@ -616,7 +616,7 @@ def build_native_fc(
         + ld.u32(0)
         for t, code, nm, cmt, cat in var_defs
     )
-    ld_body = ld.build_ld(inner_hdr, nets, native_layout=True)
+    ld_body = nh.build_single_ladder(ld, inner_hdr, nets, native_layout=True)
     payload = (
         outer_hdr
         + ld.string(fc_name)
@@ -770,26 +770,37 @@ class AutoShopProjectBuilder:
         self._local_input_cfg: Path | None = None
         self._ecat_spec: tuple[Path, tuple[str, str] | None] | None = None
         self._temp_dirs: list[Path] = []
+        self._unpacked_cache: dict[Path, Path] = {}
 
     def _ensure_dir(self, path: Path) -> Path:
-        """If a template path is a .hcpp archive, unpack it silently to a managed temp dir."""
-        if path.is_dir():
-            return path
-        if path.is_file() and path.suffix.lower() == ".hcpp":
+        """If a template path is a .hcpp archive, unpack it silently to a cached managed temp dir."""
+        resolved = path.resolve()
+        if resolved.is_dir():
+            return resolved
+        if resolved.is_file() and resolved.suffix.lower() == ".hcpp":
+            if resolved in self._unpacked_cache and self._unpacked_cache[resolved].is_dir():
+                return self._unpacked_cache[resolved]
             tmp = Path(tempfile.mkdtemp(prefix="autoshop-tpl-"))
-            c = hcpptool.Container.load(str(path))
+            c = hcpptool.Container.load(str(resolved))
             for m in c.members:
                 safe = m.name.replace("/", "_").replace("\\", "_")
                 (tmp / safe).write_bytes(m.data)
             self._temp_dirs.append(tmp)
+            self._unpacked_cache[resolved] = tmp
             return tmp
         raise FileNotFoundError(f"Template path does not exist: {path}")
 
     def _cleanup_temps(self) -> None:
+        self._unpacked_cache.clear()
         while self._temp_dirs:
             shutil.rmtree(self._temp_dirs.pop(), ignore_errors=True)
 
+    def _assert_unique(self, kind: str, name: str, existing: list[str]) -> None:
+        if any(x.lower() == name.lower() for x in existing):
+            raise ValueError(f"Duplicate {kind} name: {name!r}")
+
     def copy_standard_fb(self, fb_name: str, *, src_dir: Path | str | None = None) -> AutoShopProjectBuilder:
+        self._assert_unique("FB", fb_name, [n for n, _ in self._std_fbs] + [n for n, _, _ in self._custom_fbs])
         root = self._ensure_dir(Path(src_dir)) if src_dir else self._ensure_dir(self.standard_template_dir)
         src = root / f"{fb_name}.FB"
         if not src.is_file():
@@ -798,6 +809,7 @@ class AutoShopProjectBuilder:
         return self
 
     def copy_standard_fc(self, fc_name: str, *, src_dir: Path | str | None = None) -> AutoShopProjectBuilder:
+        self._assert_unique("FC", fc_name, [n for n, _ in self._std_fcs] + [n for n, _, _ in self._custom_fcs])
         root = self._ensure_dir(Path(src_dir)) if src_dir else self._ensure_dir(self.standard_template_dir)
         src = root / f"{fc_name}.FC"
         if not src.is_file():
@@ -806,6 +818,11 @@ class AutoShopProjectBuilder:
         return self
 
     def copy_standard_struct(self, struct_name: str, *, src_dir: Path | str | None = None) -> AutoShopProjectBuilder:
+        self._assert_unique(
+            "struct",
+            struct_name,
+            [n for n, _ in self._io_strus] + [n for n, _ in self._std_strus] + [n for n, _ in self._custom_strus],
+        )
         root = self._ensure_dir(Path(src_dir)) if src_dir else self._ensure_dir(self.standard_template_dir)
         src = root / f"{struct_name}.stru"
         if not src.is_file():
@@ -814,6 +831,7 @@ class AutoShopProjectBuilder:
         return self
 
     def add_fb(self, fb_name: str, var_defs: list[dict], nets: list[dict]) -> AutoShopProjectBuilder:
+        self._assert_unique("FB", fb_name, [n for n, _ in self._std_fbs] + [n for n, _, _ in self._custom_fbs])
         self._custom_fbs.append((fb_name, var_defs, nets))
         return self
 
@@ -823,10 +841,16 @@ class AutoShopProjectBuilder:
         var_defs: list[tuple[str, int, str, str, int]],
         nets: list[dict],
     ) -> AutoShopProjectBuilder:
+        self._assert_unique("FC", fc_name, [n for n, _ in self._std_fcs] + [n for n, _, _ in self._custom_fcs])
         self._custom_fcs.append((fc_name, var_defs, nets))
         return self
 
     def add_io_struct(self, name: str, comment: str) -> AutoShopProjectBuilder:
+        self._assert_unique(
+            "struct",
+            name,
+            [n for n, _ in self._io_strus] + [n for n, _ in self._std_strus] + [n for n, _ in self._custom_strus],
+        )
         self._io_strus.append((name, comment))
         return self
 
@@ -835,10 +859,16 @@ class AutoShopProjectBuilder:
         name: str,
         members: list[tuple[str, int | DataType, str, str]] | tuple[tuple[str, int | DataType, str, str], ...],
     ) -> AutoShopProjectBuilder:
+        self._assert_unique(
+            "struct",
+            name,
+            [n for n, _ in self._io_strus] + [n for n, _ in self._std_strus] + [n for n, _ in self._custom_strus],
+        )
         self._custom_strus.append((name, list(members)))
         return self
 
     def add_gvt(self, name: str, records: list[bytes], *, folder: str | None = None) -> AutoShopProjectBuilder:
+        self._assert_unique("GVT", name, [n for n, _, _ in self._gvts])
         self._gvts.append((name, list(records), folder))
         return self
 
@@ -850,6 +880,7 @@ class AutoShopProjectBuilder:
         *,
         address: int | None = None,
     ) -> AutoShopProjectBuilder:
+        self._assert_unique("FB instance", instance_name, [n for n, _, _, _ in self._fbi_entries])
         addr = address if address is not None else (0x02104000 + len(self._fbi_entries) * 0x100)
         self._fbi_entries.append((instance_name, fb_type, comment, addr))
         return self
@@ -859,6 +890,9 @@ class AutoShopProjectBuilder:
         return self
 
     def add_subroutine(self, name: str, nets: list[dict], *, folder: str | None = None) -> AutoShopProjectBuilder:
+        if name.upper() == "MAIN":
+            raise ValueError("Use set_main() instead of add_subroutine('MAIN')")
+        self._assert_unique("subroutine", name, [n for n, _, _ in self._subroutines])
         self._subroutines.append((name, list(nets), folder))
         return self
 
@@ -982,13 +1016,16 @@ class AutoShopProjectBuilder:
                 "*.FB", "*.FC", "*.stru", "*.csv",
             ),
         )
-        # Remove non-MAIN .LD and user .gvt files copied from custom base projects
+        # Remove non-MAIN .LD, old .FB/.FC/.stru/.csv and user .gvt files case-insensitively (cross-OS safe)
         for p in list(dst.iterdir()):
             if not p.is_file():
                 continue
-            if p.suffix.lower() == ".ld" and p.name.upper() != "MAIN.LD":
+            suf = p.suffix.lower()
+            if suf in (".fb", ".fc", ".stru", ".csv"):
                 p.unlink()
-            elif p.suffix.lower() == ".gvt" and not p.name.upper().startswith(("SYS_", "_SYS_")):
+            elif suf == ".ld" and p.name.upper() != "MAIN.LD":
+                p.unlink()
+            elif suf == ".gvt" and not p.name.upper().startswith(("SYS_", "_SYS_")):
                 p.unlink()
 
         # Resolve format headers dynamically (user base/template first, bundled reference fallback)

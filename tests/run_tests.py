@@ -23,10 +23,15 @@ from autoshop_writer import (
     VarCategory,
     audit_net_widths,
     audit_project_data,
+    build_struct_initial,
     coil,
+    compare_contact,
     contact,
+    falling_contact,
     fb_call,
     fb_var,
+    fc_call,
+    fc_var,
     get_reference_dir,
     get_standard_template_dir,
     hcpptool,
@@ -35,12 +40,15 @@ from autoshop_writer import (
     native_helpers as nh,
     network,
     patch_ethercat_axis_name,
+    primitive_array_var,
     render_template_markdown,
     resolve_template_paths,
+    rising_contact,
     rung,
     scalar_var,
     struct_var,
     sync_hcpp,
+    timer_node,
     validate_gvt_comment,
     verify_hcpp,
 )
@@ -232,6 +240,7 @@ def test_template_inspector_and_byot(tmp_root: Path) -> None:
     info_hcpp = inspect_template(std / "PLC.hcpp")
 
     assert info_dir["metadata"]["controller_model"] == "H6UA8"
+    assert info_hcpp["hcpp"]["present"] is True and info_hcpp["hcpp"]["members"] >= 80
     assert len(info_dir["blocks"]) == 8
     assert len(info_dir["structures"]) == 6
     assert [b["file"] for b in info_dir["blocks"]] == [b["file"] for b in info_hcpp["blocks"]]
@@ -331,6 +340,117 @@ def test_template_inspector_and_byot(tmp_root: Path) -> None:
     print("[PASS] test_template_inspector_and_byot")
 
 
+def test_nested_calls_branches_and_duplicates(tmp_root: Path) -> None:
+    from autoshop_writer import native_ld as ld
+
+    edge_dir = tmp_root / "EdgeStressDemo"
+    b = AutoShopProjectBuilder(edge_dir, "EdgeStressDemo", description="嵌套调用与并联分支边界测试")
+    b.add_struct("edgeCfg", [("", DataType.BOOL, "enable", "使能"), ("", DataType.INT, "rawCode", "原值"), ("", DataType.REAL, "scaledVal", "结果")])
+    b.add_fc(
+        "scaleIntToReal",
+        [
+            fc_var("", DataType.INT, "inCode", "输入整数", VarCategory.INPUT),
+            fc_var("", DataType.REAL, "outVal", "输出浮点", VarCategory.OUTPUT),
+            fc_var("", DataType.REAL, "tmpReal", "局部浮点", VarCategory.LOCAL),
+        ],
+        [network("整数转浮点并缩放", [rung([contact("TRUE")], [instruction("FLT inCode tmpReal"), instruction("DEMUL tmpReal E0.1 outVal")])])],
+    )
+    b.add_fb(
+        "nestedCtrl",
+        [
+            fb_var("BOOL", DataType.BOOL, "trigIn", "触发输入", VarCategory.INPUT, initial="OFF"),
+            fb_var("BOOL", DataType.BOOL, "doneOut", "延时输出", VarCategory.OUTPUT, initial="OFF"),
+            fb_var("edgeCfg", DataType.STRUCT, "cfg", "结构体引用", VarCategory.IN_OUT),
+            fb_var("BOOL", DataType.BOOL, "localFlag", "局部标志", VarCategory.LOCAL, initial="OFF"),
+        ],
+        [
+            network(
+                "功能块内部嵌套调用函数与定时器",
+                [
+                    rung(
+                        [contact("trigIn"), contact("cfg.enable")],
+                        [
+                            fc_call("scaleIntToReal", inputs=[("inCode", "cfg.rawCode")], outputs=[("outVal", "cfg.scaledVal")]),
+                            coil("localFlag"),
+                        ],
+                    ),
+                    rung([contact("localFlag")], [timer_node("TONR", "K200", "doneOut")]),
+                ],
+            )
+        ],
+    )
+    b.add_gvt(
+        "EdgeVars",
+        [
+            struct_var("myCfg", "edgeCfg", build_struct_initial([("enable", "ON", "使能"), ("rawCode", "10", "原值"), ("scaledVal", "0.0", "结果")]), "保持结构体", retain=True, address=0x02100000),
+            scalar_var(DataType.BOOL, "sigA", "OFF", "信号A"),
+            scalar_var(DataType.BOOL, "sigB", "OFF", "信号B"),
+            scalar_var(DataType.BOOL, "sigFall", "OFF", "下降沿信号"),
+            scalar_var(DataType.BOOL, "fbDone", "OFF", "完成信号"),
+            scalar_var(DataType.BOOL, "offDelayQ", "OFF", "断电延时输出"),
+            scalar_var(DataType.BOOL, "orMirror", "OFF", "并联镜像输出"),
+            scalar_var(DataType.BOOL, "prefixLatch", "OFF", "前缀线圈"),
+            primitive_array_var("intArr", DataType.INT, 2, "[0\x07零, 1\x07一]", "整型数组", address=0x02100100),
+        ],
+    )
+    b.add_fbi("fbNested", "nestedCtrl", "嵌套功能块实例")
+    b.set_main([network("调用边界测试", [rung([contact("TRUE")], [instruction("CALL SBR_edge")])])])
+    b.add_subroutine(
+        "SBR_edge",
+        [
+            {
+                "comment": "并联分支驱动断电延时和线圈",
+                "alternatives": [
+                    [contact("sigA"), compare_contact("LD> myCfg.rawCode K0")],
+                    [falling_contact("sigFall")],
+                    [contact("sigB")],
+                ],
+                "result": [timer_node("TOFR", "K300", "offDelayQ"), coil("orMirror")],
+            },
+            network(
+                "公共前缀调用多行功能块和普通线圈",
+                [
+                    rung([contact("sigA")], [fb_call("nestedCtrl", "fbNested", inputs=[("trigIn", "orMirror")], inouts=[("cfg", "myCfg")], outputs=[("doneOut", "fbDone")])]),
+                    rung([rising_contact("sigB")], [coil("prefixLatch")]),
+                ],
+                prefix=[contact("myCfg.enable")],
+            ),
+        ],
+    )
+
+    # Duplicate-name guard check
+    for dup_call in (
+        lambda: b.add_fb("nestedCtrl", [], []),
+        lambda: b.add_gvt("EdgeVars", []),
+        lambda: b.add_subroutine("SBR_edge", []),
+        lambda: b.add_subroutine("MAIN", []),
+    ):
+        try:
+            dup_call()
+            raise AssertionError("Duplicate name should raise ValueError")
+        except ValueError:
+            pass
+
+    summary = b.build(overwrite=True, sync_archive=True, verify=True)
+    assert summary["hcpp"]["roundtrip_ok"] is True
+    assert audit_project_data(edge_dir, strict_hcpp=True)["status"] == "PASS"
+
+    # Verify nested CALL_FC inside nestedCtrl.FB decoded cleanly and TOFR inside alternatives kept extra & WIRE_V bridges
+    fb_raw = (edge_dir / "nestedCtrl.FB").read_bytes()
+    fb_nodes, _ = ld.read_ld(fb_raw, fb_raw.find(b"AutoShop", 8) + 205)
+    assert any("CALL_FC scaleIntToReal" in n["text"] for n in fb_nodes)
+    assert any("TONR K200" in n["text"] for n in fb_nodes)
+
+    sbr_nodes, _ = ld.read_ld((edge_dir / "SBR_edge.LD").read_bytes())
+    by_id = {n["id"]: n for n in sbr_nodes}
+    tofr = next(n for n in sbr_nodes if "TOFR K300" in n["text"])
+    assert tofr["extra"] is not None
+    ty, tx = tofr["id"] // 100, tofr["id"] % 100
+    for by in (ty + 2, ty + 4):
+        assert (by * 100 + tx) in by_id and int.from_bytes(bytes.fromhex(by_id[by * 100 + tx]["head"])[4:8], "little") == 8
+    print("[PASS] test_nested_calls_branches_and_duplicates")
+
+
 def main() -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="autoshop-writer-tests-"))
     try:
@@ -339,6 +459,7 @@ def main() -> int:
         test_high_level_builder_and_audit(tmp_root)
         test_negative_guards_and_auditor_rules(tmp_root)
         test_template_inspector_and_byot(tmp_root)
+        test_nested_calls_branches_and_duplicates(tmp_root)
         print("\nALL TESTS PASSED!")
         return 0
     finally:
