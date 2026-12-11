@@ -224,6 +224,145 @@ def timer_node(instr: str, pt: str, q_var: str, *, reset: str = "-", et: str = "
     }
 
 
+MC_BLOCK_SPECS: dict[str, dict[str, object]] = {
+    "MC_Power": {
+        "en": "Enable",
+        "width": 5,
+        "height": 10,
+        "ins": ("Axis",),
+        "outs": ("Status", "Busy", "Error", "ErrorID"),
+    },
+    "MC_Home": {
+        "en": "Execute",
+        "width": 5,
+        "height": 10,
+        "ins": ("Axis", "Position"),
+        "outs": ("Done", "Busy", "CommandAborted", "Error", "ErrorID"),
+    },
+    "MC_MoveAbsolute": {
+        "en": "Execute",
+        "width": 6,
+        "height": 14,
+        "ins": ("Axis", "Position", "Velocity", "Acceleration", "Deceleration", "CurveType", "Direction"),
+        "outs": ("Done", "Busy", "CommandAborted", "Error", "ErrorID"),
+    },
+    "MC_MoveRelative": {
+        "en": "Execute",
+        "width": 6,
+        "height": 12,
+        "ins": ("Axis", "Distance", "Velocity", "Acceleration", "Deceleration", "CurveType"),
+        "outs": ("Done", "Busy", "CommandAborted", "Error", "ErrorID"),
+    },
+    "MC_MoveVelocity": {
+        "en": "Execute",
+        "width": 6,
+        "height": 10,
+        "ins": ("Axis", "Velocity", "Acceleration", "Deceleration", "CurveType"),
+        "outs": ("InVelocity", "Busy", "CommandAborted", "Error", "ErrorID"),
+    },
+    "MC_Stop": {
+        "en": "Execute",
+        "width": 5,
+        "height": 10,
+        "ins": ("Axis", "Deceleration", "CurveType"),
+        "outs": ("Done", "Busy", "Error", "ErrorID"),
+    },
+    "MC_Reset": {
+        "en": "Execute",
+        "width": 5,
+        "height": 10,
+        "ins": ("Axis",),
+        "outs": ("Done", "Busy", "Error", "ErrorID"),
+    },
+    "MC_Jog": {
+        "en": "Enable",
+        "width": 5,
+        "height": 14,
+        "ins": ("Axis", "JogForward", "JogBackward", "Velocity", "Acceleration", "Deceleration", "CurveType"),
+        "outs": ("Busy", "CommandAborted", "Error", "ErrorID"),
+    },
+    "MC_ReadActualPosition": {
+        "en": "Enable",
+        "width": 6,
+        "height": 10,
+        "ins": ("Axis",),
+        "outs": ("Valid", "Busy", "Position", "Error", "ErrorID"),
+    },
+    "MC_ReadActualVelocity": {
+        "en": "Enable",
+        "width": 6,
+        "height": 10,
+        "ins": ("Axis",),
+        "outs": ("Valid", "Busy", "Velocity", "Error", "ErrorID"),
+    },
+    "MC_ReadActualTorque": {
+        "en": "Enable",
+        "width": 6,
+        "height": 10,
+        "ins": ("Axis",),
+        "outs": ("Valid", "Busy", "Torque", "Error", "ErrorID"),
+    },
+    "MC_ReadAxisError": {
+        "en": "Enable",
+        "width": 6,
+        "height": 12,
+        "ins": ("Axis",),
+        "outs": ("Valid", "Busy", "ServoErrorID", "AxisErrorID", "Error", "ErrorID"),
+    },
+    "MC_SetPosition": {
+        "en": "Execute",
+        "width": 6,
+        "height": 10,
+        "ins": ("Axis", "Position", "Mode"),
+        "outs": ("Done", "Busy", "Error", "ErrorID"),
+    },
+}
+
+
+def mc_block(op_name: str, **pins: str) -> dict:
+    """Construct a native Easy521 built-in PLCopen motion block (kind=14, zero custom FBs required).
+
+    Example:
+        mc_block("MC_Power", Axis="Axis_0", Status="axis0Powered", Error="axis0Err")
+        mc_block("MC_Home", Axis="Axis_0", Position="E0.0", Done="axis0HomeDone")
+        mc_block("MC_MoveAbsolute", Axis="Axis_0", Position="targetPos", Velocity="moveSpeed",
+                 Acceleration="E500.0", Deceleration="E500.0", CurveType="K1", Direction="K0",
+                 Done="moveDone", Busy="moveBusy")
+    """
+    spec = MC_BLOCK_SPECS.get(op_name)
+    if spec is None:
+        raise ValueError(f"Unsupported Easy521 MC block {op_name!r}; supported: {sorted(MC_BLOCK_SPECS)}")
+    ins: tuple[str, ...] = spec["ins"]  # type: ignore[assignment]
+    outs: tuple[str, ...] = spec["outs"]  # type: ignore[assignment]
+    valid_pins = set(ins) | set(outs)
+    unknown = sorted(set(pins) - valid_pins)
+    if unknown:
+        raise ValueError(f"Unknown pin(s) for {op_name}: {unknown}; valid pins: {sorted(valid_pins)}")
+    if not str(pins.get("Axis", "")).strip():
+        raise ValueError(f"{op_name} requires Axis=... (e.g. Axis='Axis_0')")
+
+    args = [str(pins.get(p, "-")).strip() or "-" for p in (*ins, *outs)]
+    pin_specs = [*(f"{p}|1|0" for p in ins), *(f"{p}|1|1" for p in outs)]
+    # Native AutoShop V4.12 kind=14 MC_* box width (22/22 verified against axisControl.FB & saved .LD):
+    # w=5 by default; w=6 when op_name > 18 chars (e.g. MC_ReadActualPosition) or any operand > 18 chars.
+    # Overshooting width causes AutoShop paste to backfill a stray trailing WIRE_H (kind=7) cell.
+    max_arg_len = max((len(a) for a in args if a != "-"), default=0)
+    box_w = 6 if (len(op_name) > 18 or max_arg_len > 18) else 5
+    return {
+        "kind": int(NodeKind.TIMER),  # kind=14: built-in multi-pin instruction
+        "text": " ".join([op_name, *args]),
+        "width": box_w,
+        "height": int(spec["height"]),  # type: ignore[arg-type]
+        "extra": {
+            "version": "0.02",
+            "en": str(spec["en"]),
+            "ins": len(ins),
+            "outs": len(outs),
+            "strings": [op_name, *args, *pin_specs],
+        },
+    }
+
+
 def fb_call(
     fb_name: str,
     instance: str,

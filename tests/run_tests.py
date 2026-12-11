@@ -562,6 +562,56 @@ def test_clipboard_codecs_and_inplace_patcher(tmp_root: Path) -> None:
     hdr_clip = _encode_single_node_clip(hdr_n, force_max_y=max_y_n)
     assert decode_ld_clipboard(hdr_clip)["bbox"]["max_y"] == max_y_n
 
+    # 2c. Native Easy521 PLCopen MC_* blocks (zero custom FB required) clipboard roundtrip
+    from autoshop_writer import MC_BLOCK_SPECS, mc_block
+
+    mc_nets = [
+        network("原生使能", [rung([contact("axis0Enable")], [mc_block("MC_Power", Axis="Axis_0", Status="axis0Powered", Error="axis0Err")])]),
+        network("原生回零", [rung([contact("axis0HomeReq")], [mc_block("MC_Home", Axis="Axis_0", Position="E0.0", Done="axis0HomeDone")])]),
+        network(
+            "原生绝对定位",
+            [
+                rung(
+                    [contact("axis0MoveReq")],
+                    [
+                        mc_block(
+                            "MC_MoveAbsolute",
+                            Axis="Axis_0",
+                            Position="axis0Pos",
+                            Velocity="axis0Vel",
+                            Acceleration="E500.0",
+                            Deceleration="E500.0",
+                            CurveType="K1",
+                            Direction="K0",
+                            Done="axis0MoveDone",
+                            Busy="axis0MoveBusy",
+                        )
+                    ],
+                )
+            ],
+        ),
+        network("原生停止与复位", [rung([contact("axis0StopReq")], [mc_block("MC_Stop", Axis="Axis_0", Deceleration="E800.0", CurveType="K1", Done="axis0StopDone")]), rung([contact("axis0ResetReq")], [mc_block("MC_Reset", Axis="Axis_0", Done="axis0ResetDone")])]),
+    ]
+    mc_blob = encode_ld_clipboard(mc_nets)
+    mc_dec = decode_ld_clipboard(mc_blob)
+    mc_nodes = [n for n in mc_dec["nodes"] if n["kind"] == 14]
+    assert len(mc_nodes) == 5, mc_nodes
+    by_op = {n["extra"]["strings"][0]: n for n in mc_nodes}
+    assert by_op["MC_Power"]["width"] == 5 and by_op["MC_Power"]["height"] == 10 and by_op["MC_Power"]["extra"]["en"] == "Enable"
+    assert by_op["MC_Home"]["width"] == 5 and by_op["MC_Home"]["height"] == 10 and by_op["MC_Home"]["extra"]["en"] == "Execute"
+    assert by_op["MC_MoveAbsolute"]["width"] == 5 and by_op["MC_MoveAbsolute"]["height"] == 14 and by_op["MC_MoveAbsolute"]["extra"]["ins"] == 7
+    assert by_op["MC_Stop"]["width"] == 5 and by_op["MC_Stop"]["height"] == 10
+    assert by_op["MC_Reset"]["width"] == 5 and by_op["MC_Reset"]["height"] == 10
+    # Long operand (>18 chars) or long op name (>18 chars) expands MC_* box width to 6
+    assert mc_block("MC_MoveAbsolute", Axis="Axis_0", Position="axis.absolutePosition")["width"] == 6
+    assert mc_block("MC_ReadActualPosition", Axis="Axis_0", Position="axis0ActualPos")["width"] == 6
+    assert len(MC_BLOCK_SPECS) >= 13
+    try:
+        mc_block("MC_Power", Axis="Axis_0", BogusPin="X0")
+        raise AssertionError("Should reject unknown MC_Power pin")
+    except ValueError:
+        pass
+
     # 3. AutoShopProjectPatcher in-place modification & rollback
     demo = load_module(REPO_ROOT / "examples" / "02_build_custom_fb_fc_project.py", "demo02_patch")
     dst = tmp_root / "PatchTarget"

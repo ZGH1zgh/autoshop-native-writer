@@ -488,6 +488,71 @@ def _send_vk_chord(vks: list[int]) -> None:
         raise RuntimeError(f"SendInput sent {sent}/{len(events)} key events")
 
 
+def _send_vk_sequence(steps: list[tuple[int, int]]) -> None:
+    """Dispatch multiple sequential key taps [(vk, count), ...] in ONE single Win32 SendInput call."""
+    _require_windows()
+    total_presses = sum(max(0, int(cnt)) for _, cnt in steps)
+    if total_presses <= 0:
+        return
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", ctypes.c_ushort),
+            ("wScan", ctypes.c_ushort),
+            ("dwFlags", ctypes.c_uint),
+            ("time", ctypes.c_uint),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("_pad", ctypes.c_byte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_uint), ("union", _INPUT_UNION)]
+
+    events = []
+    for vk, cnt in steps:
+        for _ in range(max(0, int(cnt))):
+            dn = INPUT(type=1)
+            dn.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+            up = INPUT(type=1)
+            up.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=2, time=0, dwExtraInfo=0)
+            events.append(dn)
+            events.append(up)
+
+    arr = (INPUT * len(events))(*events)
+    sent = ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+    if sent != len(events):
+        raise RuntimeError(f"SendInput sent {sent}/{len(events)} key sequence events")
+
+
+def _sync_ui_fence(hwnd: int, *, pre_wait_sec: float = 0.016, timeout_ms: int = 800, passes: int = 2) -> bool:
+    """Win32 WM_NULL synchronous UI fence: waits until AutoShop's UI thread finishes queued input & paste handlers."""
+    _require_windows()
+    from ctypes import wintypes
+
+    if pre_wait_sec > 0:
+        time.sleep(pre_wait_sec)
+    user32 = ctypes.windll.user32
+    user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    res = ctypes.c_size_t(0)
+    ok = True
+    for _ in range(max(1, passes)):
+        # WM_NULL = 0x0000, SMTO_ABORTIFHUNG = 0x0002
+        if not user32.SendMessageTimeoutW(hwnd, 0x0000, 0, 0, 0x0002, timeout_ms, ctypes.byref(res)):
+            ok = False
+    return ok
+
+
 def _activate_and_send_keys(
     hwnd: int,
     chords: list[list[int]],
@@ -720,6 +785,12 @@ def _mouse_click_screen(screen_x: int, screen_y: int) -> None:
     user32.SendInput(2, arr, ctypes.sizeof(INPUT))
 
 
+def _mouse_double_click_screen(screen_x: int, screen_y: int) -> None:
+    _mouse_click_screen(screen_x, screen_y)
+    time.sleep(0.035)
+    _mouse_click_screen(screen_x, screen_y)
+
+
 def _mouse_wheel_screen(screen_x: int, screen_y: int, delta: int) -> None:
     _ensure_dpi_aware()
     user32 = ctypes.windll.user32
@@ -872,8 +943,8 @@ def live_paste_ladder(
     maximize: bool = True,
     stream_networks: bool = False,
     stream_elements: bool = False,
-    network_delay_sec: float = 0.22,
-    element_delay_sec: float = 0.11,
+    network_delay_sec: float = 0.055,
+    element_delay_sec: float = 0.032,
     save_after: bool = False,
     title_contains: str = "",
     trigger_compile: bool = False,
@@ -884,9 +955,9 @@ def live_paste_ladder(
     """Encode ladder networks into 'LD Clip Format V3' and (Mode 2 default) auto-paste into maximized AutoShop.
 
     Modes (with auto_paste=True):
-      - stream_elements=True: Contact-by-contact / block-by-block rapid cascade (Video #1 style),
-        pre-allocating each network frame above the trailing empty networks (preserving all >=6 empty
-        networks untouched, zero empty networks between programs, zero deleted networks).
+      - stream_elements=True: High-speed Mode A contact-by-contact / block-by-block cascade synced via
+        Win32 WM_NULL UI fence + batched SendInput arrow keys (preserving all trailing empty networks
+        untouched, zero empty networks between logic networks, zero deleted networks).
       - stream_networks=True: Network-by-network rapid cascade in strict top-to-bottom order.
       - Default (both False): Single-shot batch Ctrl+V paste.
     """
@@ -905,6 +976,7 @@ def live_paste_ladder(
     stream_trace: list[dict[str, Any]] = []
     try:
         if auto_paste and target_win is not None and stream_elements:
+            main_hwnd = target_win["hwnd"]
             # Pre-decompose every network BEFORE touching UI for blazing wall-clock speed
             prepared = []
             for net in networks:
@@ -914,10 +986,11 @@ def live_paste_ladder(
                 elem_clips = [(e, _encode_single_node_clip(e["node"])) for e in elems]
                 prepared.append((net, hdr_clip, elem_clips, net_max_y, has_branches, full_clip))
 
-            _activate_and_send_keys(target_win["hwnd"], [], maximize=maximize, settle_sec=0.04, final_wait_sec=0.06)
-            view_rect = _find_active_mdi_view_rect(target_win["hwnd"])
+            _activate_and_send_keys(main_hwnd, [], maximize=maximize, settle_sec=0.03, final_wait_sec=0.04)
+            view_rect = _find_active_mdi_view_rect(main_hwnd)
             # Select 网络1 (first empty anchor) once via Ctrl+Home + header bar click
             _select_next_anchor_header(view_rect, first_network=True)
+            _sync_ui_fence(main_hwnd, pre_wait_sec=0.015)
 
             for idx, (net, hdr_clip, elem_clips, net_max_y, has_branches, full_clip) in enumerate(prepared):
                 t0 = time.perf_counter()
@@ -925,17 +998,13 @@ def live_paste_ladder(
                     # Preserve exact parallel branch topology atomically
                     _put_clipboard_items([(fmt_ld, full_clip, max(8192, len(full_clip) + 128))])
                     _send_vk_chord([0x11, ord("V")])
-                    time.sleep(max(0.20, float(network_delay_sec)))
-                    # Advance cursor cleanly onto next empty anchor header
+                    _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.045, float(network_delay_sec)))
+                    # Advance cursor cleanly onto next empty anchor header in ONE batched SendInput
                     if idx < len(prepared) - 1:
-                        _send_vk_chord([0x28])  # DOWN into row 1 col 0
-                        time.sleep(0.025)
                         cur_y = 1
-                        steps_down = max(1, (net_max_y + 1 - cur_y) // 2)
-                        for _ in range(steps_down):
-                            _send_vk_chord([0x28])
-                            time.sleep(0.018)
-                        time.sleep(0.05)
+                        steps_down = 1 + max(1, (net_max_y + 1 - cur_y) // 2)
+                        _send_vk_sequence([(0x28, steps_down)])
+                        _sync_ui_fence(main_hwnd, pre_wait_sec=0.016)
                     stream_trace.append(
                         {
                             "index": idx + 1,
@@ -950,52 +1019,55 @@ def live_paste_ladder(
                 # 1. Pre-allocate empty network frame with exact title & row height above Empty Anchor 1
                 _put_clipboard_items([(fmt_ld, hdr_clip, 8192)])
                 _send_vk_chord([0x11, ord("V")])
-                time.sleep(max(0.18, float(element_delay_sec) * 1.6))
+                _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.045, float(element_delay_sec) * 1.4))
 
                 # 2. Step DOWN once from selected network header into (x=0, y=1)
-                _send_vk_chord([0x28])  # VK_DOWN
-                time.sleep(0.035)
+                _send_vk_sequence([(0x28, 1)])  # VK_DOWN
+                _sync_ui_fence(main_hwnd, pre_wait_sec=0.014, passes=1)
 
                 # 3. Rapidly paste every single element left-to-right, top-to-bottom!
                 cur_x, cur_y = 0, 1
                 col_steps_from_zero = 0
                 prev_elem_w = 1
                 for e, e_clip in elem_clips:
+                    nav_seq: list[tuple[int, int]] = []
                     if e["y"] > cur_y:
-                        for _ in range(col_steps_from_zero):
-                            _send_vk_chord([0x25])  # VK_LEFT
-                            time.sleep(0.015)
+                        if col_steps_from_zero > 0:
+                            nav_seq.append((0x25, col_steps_from_zero))  # VK_LEFT -> col 0
+                        down_steps = (e["y"] - cur_y) // 2
+                        if down_steps > 0:
+                            nav_seq.append((0x28, down_steps))  # VK_DOWN (+2 rows per tap at col 0)
                         cur_x = 0
                         col_steps_from_zero = 0
                         prev_elem_w = 1
-                        down_steps = (e["y"] - cur_y) // 2
-                        for _ in range(down_steps):
-                            _send_vk_chord([0x28])  # VK_DOWN (2 rows per step at col 0)
-                            time.sleep(0.018)
                         cur_y = e["y"]
+                    right_steps = 0
                     while cur_x < e["x"]:
-                        _send_vk_chord([0x27])  # VK_RIGHT
                         cur_x += prev_elem_w
                         prev_elem_w = 1
                         col_steps_from_zero += 1
-                        time.sleep(0.015)
-                    time.sleep(0.015)
+                        right_steps += 1
+                    if right_steps > 0:
+                        nav_seq.append((0x27, right_steps))  # VK_RIGHT
+                    if nav_seq:
+                        _send_vk_sequence(nav_seq)
+                        _sync_ui_fence(main_hwnd, pre_wait_sec=0.012, passes=1)
                     _put_clipboard_items([(fmt_ld, e_clip, max(8192, len(e_clip) + 128))])
                     _send_vk_chord([0x11, ord("V")])
                     prev_elem_w = max(1, int(e["w"]))
                     is_heavy = int(e["kind"]) in (14, 15, 16)
-                    time.sleep(max(0.18, float(element_delay_sec) * 1.6) if is_heavy else max(0.095, float(element_delay_sec)))
+                    wait_s = max(0.055, float(element_delay_sec) * 1.6) if is_heavy else max(0.028, float(element_delay_sec))
+                    _sync_ui_fence(main_hwnd, pre_wait_sec=wait_s)
 
-                # 4. Return to col 0 and step straight onto Empty Anchor 1 header (y = net_max_y + 1)
+                # 4. Return to col 0 and step straight onto Empty Anchor 1 header (y = net_max_y + 1) in ONE batch
                 if idx < len(prepared) - 1:
-                    for _ in range(col_steps_from_zero):
-                        _send_vk_chord([0x25])  # VK_LEFT
-                        time.sleep(0.015)
+                    end_seq: list[tuple[int, int]] = []
+                    if col_steps_from_zero > 0:
+                        end_seq.append((0x25, col_steps_from_zero))  # VK_LEFT
                     down_to_next = max(1, (net_max_y + 1 - cur_y) // 2)
-                    for _ in range(down_to_next):
-                        _send_vk_chord([0x28])  # VK_DOWN
-                        time.sleep(0.018)
-                    time.sleep(0.05)
+                    end_seq.append((0x28, down_to_next))  # VK_DOWN
+                    _send_vk_sequence(end_seq)
+                    _sync_ui_fence(main_hwnd, pre_wait_sec=0.018)
 
                 stream_trace.append(
                     {
@@ -1010,29 +1082,30 @@ def live_paste_ladder(
 
             if save_after:
                 _send_vk_chord([0x11, ord("S")])
-                time.sleep(0.15)
+                _sync_ui_fence(main_hwnd, pre_wait_sec=0.06)
                 saved = True
             if trigger_compile:
                 _send_vk_chord([0x76])  # F7
-                time.sleep(0.18)
+                _sync_ui_fence(main_hwnd, pre_wait_sec=0.08)
                 compiled = True
             pasted = True
         elif auto_paste and target_win is not None and stream_networks:
+            main_hwnd = target_win["hwnd"]
             # Pre-encode all individual networks BEFORE touching UI for minimum wall-clock latency
             per_net_payloads = [
                 encode_ld_clipboard([net], system_axis=system_axis, max_cond_w=max_cond_w)
                 for net in networks
             ]
             # Activate & maximize once upfront
-            _activate_and_send_keys(target_win["hwnd"], [], maximize=maximize, settle_sec=0.05, final_wait_sec=0.08)
-            view_rect = _find_active_mdi_view_rect(target_win["hwnd"])
+            _activate_and_send_keys(main_hwnd, [], maximize=maximize, settle_sec=0.04, final_wait_sec=0.05)
+            view_rect = _find_active_mdi_view_rect(main_hwnd)
 
             for idx, (net, net_payload) in enumerate(zip(networks, per_net_payloads)):
                 t0 = time.perf_counter()
                 click_xy = _select_next_anchor_header(view_rect, first_network=(idx == 0))
                 _put_clipboard_items([(fmt_ld, net_payload, max(8192, len(net_payload) + 128))])
                 _send_vk_chord([0x11, ord("V")])  # Ctrl+V
-                time.sleep(max(0.14, float(network_delay_sec)))
+                _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.05, float(network_delay_sec)))
                 stream_trace.append(
                     {
                         "index": idx + 1,
@@ -1045,11 +1118,11 @@ def live_paste_ladder(
 
             if save_after:
                 _send_vk_chord([0x11, ord("S")])  # Ctrl+S
-                time.sleep(0.15)
+                _sync_ui_fence(main_hwnd, pre_wait_sec=0.06)
                 saved = True
             if trigger_compile:
                 _send_vk_chord([0x76])  # F7
-                time.sleep(0.18)
+                _sync_ui_fence(main_hwnd, pre_wait_sec=0.08)
                 compiled = True
             pasted = True
         else:
@@ -1241,31 +1314,38 @@ def import_gvt_csv_live(
     btn_open = user32.GetDlgItem(open_dlg, 1)
     user32.PostMessageW(btn_open, 0x00F5, 0, 0)  # BM_CLICK
 
-    # 2. Overwrite confirmation dialog ('AutoShop', Button id=6 '是(Y)')
-    confirm_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="AutoShop", timeout_sec=4.0)
-    btn_yes = user32.GetDlgItem(confirm_dlg, 6)
+    # 2. Overwrite confirmation dialog ('AutoShop', Button id=6 '是(Y)') OR direct completion ('导入数据成功！', id=2/1)
+    first_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="AutoShop", timeout_sec=4.0)
+    btn_yes = user32.GetDlgItem(first_dlg, 6)
     if btn_yes:
         user32.PostMessageW(btn_yes, 0x00F5, 0, 0)  # BM_CLICK '是(Y)'
-        # Wait for confirm_dlg to close before polling success popup
         for _ in range(100):
-            if not user32.IsWindowVisible(confirm_dlg):
+            if not user32.IsWindowVisible(first_dlg):
                 break
             time.sleep(0.015)
-
-    # 3. Completion popup ('导入数据成功！', Button id=2 '确定')
-    done_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="AutoShop", timeout_sec=5.0)
-    btn_ok = user32.GetDlgItem(done_dlg, 2) or user32.GetDlgItem(done_dlg, 1)
-    if btn_ok:
-        user32.PostMessageW(btn_ok, 0x00F5, 0, 0)
-        for _ in range(100):
-            if not user32.IsWindowVisible(done_dlg):
-                break
-            time.sleep(0.015)
+        # 3. Completion popup ('导入数据成功！', Button id=2 '确定')
+        done_dlg = _find_owned_dialog(main_hwnd, cls_contains="#32770", title_contains="AutoShop", timeout_sec=5.0)
+        btn_ok = user32.GetDlgItem(done_dlg, 2) or user32.GetDlgItem(done_dlg, 1)
+        if btn_ok:
+            user32.PostMessageW(btn_ok, 0x00F5, 0, 0)
+            for _ in range(100):
+                if not user32.IsWindowVisible(done_dlg):
+                    break
+                time.sleep(0.015)
+    else:
+        # Empty table skips overwrite confirmation and shows completion popup directly
+        btn_ok = user32.GetDlgItem(first_dlg, 2) or user32.GetDlgItem(first_dlg, 1)
+        if btn_ok:
+            user32.PostMessageW(btn_ok, 0x00F5, 0, 0)
+            for _ in range(100):
+                if not user32.IsWindowVisible(first_dlg):
+                    break
+                time.sleep(0.015)
 
     if save_after:
-        time.sleep(0.05)
+        _sync_ui_fence(main_hwnd, pre_wait_sec=0.03)
         _send_vk_chord([0x11, ord("S")])
-        time.sleep(0.10)
+        _sync_ui_fence(main_hwnd, pre_wait_sec=0.06)
 
     return {
         "mode": "native_csv_import",
@@ -1372,3 +1452,572 @@ def read_autoshop_clipboard() -> dict[str, Any]:
         return {"format": None, "empty": True}
     finally:
         user32.CloseClipboard()
+
+
+# ---------------------------------------------------------------------------
+# Pure in-app zero-restart AutoShop IDE primitives (DPI-independent SysTreeView32)
+# ---------------------------------------------------------------------------
+
+def _get_dpi_scale(hwnd: int) -> tuple[float, float]:
+    """Compute exact (scale_x, scale_y) between AutoShop's logical DPI (usually 96) and physical monitor DPI."""
+    _ensure_dpi_aware()
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    shcore = ctypes.windll.shcore
+    user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+    user32.GetDpiForWindow.restype = wintypes.UINT
+    user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    shcore.GetDpiForMonitor.argtypes = [
+        wintypes.HMONITOR,
+        ctypes.c_int,
+        ctypes.POINTER(wintypes.UINT),
+        ctypes.POINTER(wintypes.UINT),
+    ]
+    win_dpi = int(user32.GetDpiForWindow(hwnd) or 96)
+    hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    mdx, mdy = wintypes.UINT(96), wintypes.UINT(96)
+    try:
+        shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(mdx), ctypes.byref(mdy))
+    except Exception:
+        mdx, mdy = wintypes.UINT(win_dpi), wintypes.UINT(win_dpi)
+    return (mdx.value / float(win_dpi), mdy.value / float(win_dpi))
+
+
+def _find_project_tree_hwnd(main_hwnd: int) -> int:
+    """Find AutoShop's left '工程管理' SysTreeView32 child handle."""
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+
+    tree_hwnd = 0
+
+    def cb(ch, _):
+        nonlocal tree_hwnd
+        cbuf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(ch, cbuf, 128)
+        if cbuf.value == "SysTreeView32":
+            p = user32.GetParent(ch)
+            tbuf = ctypes.create_unicode_buffer(128)
+            user32.GetWindowTextW(p, tbuf, 128)
+            if "工程管理" in tbuf.value:
+                tree_hwnd = int(ch)
+                return False
+        return True
+
+    user32.EnumChildWindows(main_hwnd, WNDENUMPROC(cb), 0)
+    if not tree_hwnd:
+        raise RuntimeError("Could not locate AutoShop '工程管理' SysTreeView32 control")
+    return tree_hwnd
+
+
+def _find_process_popup(main_hwnd: int, pid: int, *, cls_contains: str = ":800:", timeout_sec: float = 2.0) -> tuple[int, str, str, list[int]]:
+    """Locate a visible popup menu or modal dialog belonging to AutoShop pid."""
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+
+    deadline = time.perf_counter() + timeout_sec
+    while time.perf_counter() < deadline:
+        found: list[tuple[int, str, str, list[int]]] = []
+
+        def _cb(w, _):
+            if int(w) == main_hwnd or not user32.IsWindowVisible(w):
+                return True
+            p = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(w, ctypes.byref(p))
+            if int(p.value) != pid:
+                return True
+            cbuf = ctypes.create_unicode_buffer(128)
+            tbuf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(w, cbuf, 128)
+            user32.GetWindowTextW(w, tbuf, 256)
+            if cls_contains and cls_contains not in cbuf.value:
+                return True
+            rc = wintypes.RECT()
+            user32.GetWindowRect(w, ctypes.byref(rc))
+            if (rc.right - rc.left) > 30 and (rc.bottom - rc.top) > 20:
+                found.append((int(w), cbuf.value, tbuf.value, [int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)]))
+                return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        if found:
+            return found[0]
+        time.sleep(0.015)
+    raise TimeoutError(f"Timed out waiting for AutoShop popup (cls_contains={cls_contains!r})")
+
+
+class _ProjectTreeSession:
+    """Cross-process 32-bit WOW64 SysTreeView32 accessor for AutoShop's '工程管理' tree."""
+
+    class _TVITEMW32(ctypes.Structure):
+        _fields_ = [
+            ("mask", ctypes.c_uint32),
+            ("hItem", ctypes.c_uint32),
+            ("state", ctypes.c_uint32),
+            ("stateMask", ctypes.c_uint32),
+            ("pszText", ctypes.c_uint32),
+            ("cchTextMax", ctypes.c_int32),
+            ("iImage", ctypes.c_int32),
+            ("iSelectedImage", ctypes.c_int32),
+            ("cChildren", ctypes.c_int32),
+            ("lParam", ctypes.c_int32),
+        ]
+
+    def __init__(self, main_hwnd: int, pid: int):
+        self.main_hwnd = main_hwnd
+        self.pid = pid
+        self.tree_hwnd = _find_project_tree_hwnd(main_hwnd)
+        self.scale_x, self.scale_y = _get_dpi_scale(main_hwnd)
+        self.hproc = None
+        self.rmem = None
+        self.rtxt = None
+
+    def __enter__(self) -> "_ProjectTreeSession":
+        from ctypes import wintypes
+
+        self.u32 = ctypes.windll.user32
+        self.k32 = ctypes.windll.kernel32
+        self.u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        self.u32.SendMessageW.restype = ctypes.c_ssize_t
+        self.u32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        self.k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.k32.OpenProcess.restype = wintypes.HANDLE
+        self.k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.k32.VirtualAllocEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
+        self.k32.VirtualAllocEx.restype = ctypes.c_void_p
+        self.k32.VirtualFreeEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+        self.k32.WriteProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+        self.k32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+
+        self.hproc = self.k32.OpenProcess(0x0438, False, self.pid)  # VM_OPERATION|VM_READ|VM_WRITE|QUERY
+        if not self.hproc:
+            raise RuntimeError(f"OpenProcess failed for AutoShop pid={self.pid}")
+        self.rmem = self.k32.VirtualAllocEx(self.hproc, None, 1024, 0x3000, 0x04)
+        if not self.rmem:
+            self.k32.CloseHandle(self.hproc)
+            self.hproc = None
+            raise MemoryError("VirtualAllocEx failed for SysTreeView32 IPC")
+        self.rtxt = self.rmem + 128
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.hproc and self.rmem:
+            self.k32.VirtualFreeEx(self.hproc, self.rmem, 0, 0x8000)
+        if self.hproc:
+            self.k32.CloseHandle(self.hproc)
+        self.hproc = None
+        self.rmem = None
+
+    def get_text(self, hi: int) -> str:
+        wcnt, rcnt = ctypes.c_size_t(0), ctypes.c_size_t(0)
+        it = self._TVITEMW32(mask=1, hItem=hi & 0xFFFFFFFF, pszText=self.rtxt & 0xFFFFFFFF, cchTextMax=128)
+        self.k32.WriteProcessMemory(self.hproc, self.rmem, ctypes.byref(it), ctypes.sizeof(it), ctypes.byref(wcnt))
+        self.u32.SendMessageW(self.tree_hwnd, 0x113E, 0, self.rmem)  # TVM_GETITEMW
+        buf = ctypes.create_unicode_buffer(128)
+        self.k32.ReadProcessMemory(self.hproc, self.rtxt, buf, 256, ctypes.byref(rcnt))
+        return buf.value
+
+    def list_items(self, *, parent_name: str | None = None) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+
+        def walk(hi: int, depth: int):
+            while hi:
+                out.append({"depth": depth, "name": self.get_text(hi), "hitem": int(hi)})
+                ch = self.u32.SendMessageW(self.tree_hwnd, 0x110A, 4, hi)  # TVGN_CHILD
+                if ch:
+                    walk(int(ch), depth + 1)
+                hi = int(self.u32.SendMessageW(self.tree_hwnd, 0x110A, 1, hi))  # TVGN_NEXT
+
+        if parent_name is not None:
+            p_hi = self.find_item(parent_name)
+            if not p_hi:
+                return []
+            first_ch = int(self.u32.SendMessageW(self.tree_hwnd, 0x110A, 4, p_hi))
+            if first_ch:
+                walk(first_ch, 0)
+            return out
+
+        root = int(self.u32.SendMessageW(self.tree_hwnd, 0x110A, 0, 0))  # TVGN_ROOT
+        if root:
+            walk(root, 0)
+        return out
+
+    def children_of(self, parent_name: str) -> list[str]:
+        p_hi = self.find_item(parent_name)
+        if not p_hi:
+            return []
+        names: list[str] = []
+        ch = int(self.u32.SendMessageW(self.tree_hwnd, 0x110A, 4, p_hi))
+        while ch:
+            names.append(self.get_text(ch))
+            ch = int(self.u32.SendMessageW(self.tree_hwnd, 0x110A, 1, ch))
+        return names
+
+    def find_item(self, name: str, *, parent_name: str | None = None) -> int:
+        def walk_find(hi: int) -> int:
+            while hi:
+                if self.get_text(hi) == name:
+                    return hi
+                ch = int(self.u32.SendMessageW(self.tree_hwnd, 0x110A, 4, hi))
+                if ch:
+                    res = walk_find(ch)
+                    if res:
+                        return res
+                hi = int(self.u32.SendMessageW(self.tree_hwnd, 0x110A, 1, hi))
+            return 0
+
+        if parent_name is not None:
+            p_hi = self.find_item(parent_name)
+            if not p_hi:
+                return 0
+            first_ch = int(self.u32.SendMessageW(self.tree_hwnd, 0x110A, 4, p_hi))
+            return walk_find(first_ch) if first_ch else 0
+
+        root = int(self.u32.SendMessageW(self.tree_hwnd, 0x110A, 0, 0))
+        return walk_find(root) if root else 0
+
+    def item_screen_center(self, hi: int) -> tuple[int, int]:
+        from ctypes import wintypes
+
+        self.u32.SendMessageW(self.tree_hwnd, 0x1114, 0, hi)  # TVM_ENSUREVISIBLE
+        self.u32.SendMessageW(self.tree_hwnd, 0x110B, 9, hi)  # TVM_SELECTITEM (TVGN_CARET)
+        _sync_ui_fence(self.main_hwnd, pre_wait_sec=0.02, passes=1)
+        wcnt, rcnt = ctypes.c_size_t(0), ctypes.c_size_t(0)
+        rc_in = wintypes.RECT(hi & 0xFFFFFFFF, 0, 0, 0)
+        self.k32.WriteProcessMemory(self.hproc, self.rmem, ctypes.byref(rc_in), ctypes.sizeof(rc_in), ctypes.byref(wcnt))
+        ok = self.u32.SendMessageW(self.tree_hwnd, 0x1104, 1, self.rmem)  # TVM_GETITEMRECT (text only)
+        if not ok:
+            raise RuntimeError(f"TVM_GETITEMRECT failed for tree item hitem={hi}")
+        rc_out = wintypes.RECT()
+        self.k32.ReadProcessMemory(self.hproc, self.rmem, ctypes.byref(rc_out), ctypes.sizeof(rc_out), ctypes.byref(rcnt))
+        pt0 = wintypes.POINT(0, 0)
+        self.u32.ClientToScreen(self.tree_hwnd, ctypes.byref(pt0))
+        cx = pt0.x + int(round(((rc_out.left + rc_out.right) / 2.0) * self.scale_x))
+        cy = pt0.y + int(round(((rc_out.top + rc_out.bottom) / 2.0) * self.scale_y))
+        return (cx, cy)
+
+    def right_click_item(self, name: str, *, parent_name: str | None = None) -> tuple[int, str, str, list[int]]:
+        hi = self.find_item(name, parent_name=parent_name)
+        if not hi:
+            raise LookupError(f"Tree item {name!r} not found (parent={parent_name!r})")
+        cx, cy = self.item_screen_center(hi)
+        _mouse_click_screen(cx, cy)
+        _sync_ui_fence(self.main_hwnd, pre_wait_sec=0.02, passes=1)
+        _mouse_right_click_screen(cx, cy)
+        return _find_process_popup(self.main_hwnd, self.pid, cls_contains=":800:", timeout_sec=2.0)
+
+
+def _get_window_title(hwnd: int) -> str:
+    user32 = ctypes.windll.user32
+    tlen = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(tlen + 2)
+    user32.GetWindowTextW(hwnd, buf, tlen + 1)
+    return buf.value
+
+
+def list_project_tree_items(
+    title_contains: str = "",
+    *,
+    parent_name: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read AutoShop's live '工程管理' tree items by exact text (zero pixel guessing)."""
+    win = _select_target_autoshop(title_contains)
+    with _ProjectTreeSession(win["hwnd"], win["pid"]) as tree:
+        return tree.list_items(parent_name=parent_name)
+
+
+def open_project_tree_item_live(
+    name: str,
+    *,
+    parent_name: str | None = None,
+    title_contains: str = "",
+    maximize: bool = True,
+) -> dict[str, Any]:
+    """Open any POU, GVT, FB, FC, or Axis tab inside the open AutoShop window by exact tree name."""
+    t0 = time.perf_counter()
+    win = _select_target_autoshop(title_contains)
+    hwnd, pid = win["hwnd"], win["pid"]
+    _activate_and_send_keys(hwnd, [], maximize=maximize, settle_sec=0.03, final_wait_sec=0.04)
+
+    if f"[{name}]" in _get_window_title(hwnd):
+        return {"name": name, "already_active": True, "title": _get_window_title(hwnd), "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+
+    with _ProjectTreeSession(hwnd, pid) as tree:
+        hi = tree.find_item(name, parent_name=parent_name)
+        if not hi:
+            raise LookupError(f"Tree item {name!r} not found (parent={parent_name!r})")
+        cx, cy = tree.item_screen_center(hi)
+        _mouse_double_click_screen(cx, cy)
+
+    deadline = time.perf_counter() + 2.0
+    while time.perf_counter() < deadline:
+        if f"[{name}]" in _get_window_title(hwnd):
+            break
+        time.sleep(0.025)
+    _sync_ui_fence(hwnd, pre_wait_sec=0.02)
+    return {
+        "name": name,
+        "already_active": False,
+        "title": _get_window_title(hwnd),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
+def add_motion_axis_live(
+    *,
+    title_contains: str = "",
+    maximize: bool = True,
+) -> dict[str, Any]:
+    """Add a new motion axis (Axis_0, Axis_1, ...) directly inside the open AutoShop project with zero restart."""
+    t0 = time.perf_counter()
+    win = _select_target_autoshop(title_contains)
+    hwnd, pid = win["hwnd"], win["pid"]
+    _activate_and_send_keys(hwnd, [], maximize=maximize, settle_sec=0.03, final_wait_sec=0.04)
+
+    with _ProjectTreeSession(hwnd, pid) as tree:
+        before = tree.children_of("运动控制轴")
+        _mhw, _cls, _ttl, mrc = tree.right_click_item("运动控制轴")
+        # Context menu has 3 items: [添加轴, 删除所有, 粘贴] -> item 1 at ratio 0.18
+        _mouse_click_screen((mrc[0] + mrc[2]) // 2, mrc[1] + int((mrc[3] - mrc[1]) * 0.18))
+        deadline = time.perf_counter() + 3.0
+        after = before
+        while time.perf_counter() < deadline:
+            after = tree.children_of("运动控制轴")
+            if len(after) > len(before):
+                break
+            time.sleep(0.025)
+        if len(after) <= len(before):
+            raise RuntimeError(f"add_motion_axis_live did not produce a new axis (axes={after})")
+        new_axis = next((a for a in after if a not in before), after[-1])
+    _sync_ui_fence(hwnd, pre_wait_sec=0.02)
+    return {
+        "axis_name": new_axis,
+        "axes": after,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
+def create_gvt_live(
+    table_name: str | None = None,
+    *,
+    title_contains: str = "",
+    maximize: bool = True,
+) -> dict[str, Any]:
+    """Create (or open existing) global variable table directly inside open AutoShop without restarting."""
+    t0 = time.perf_counter()
+    win = _select_target_autoshop(title_contains)
+    hwnd, pid = win["hwnd"], win["pid"]
+    _activate_and_send_keys(hwnd, [], maximize=maximize, settle_sec=0.03, final_wait_sec=0.04)
+
+    with _ProjectTreeSession(hwnd, pid) as tree:
+        if table_name and tree.find_item(table_name, parent_name="全局变量"):
+            res = open_project_tree_item_live(table_name, parent_name="全局变量", title_contains=title_contains, maximize=maximize)
+            return {"table_name": table_name, "created": False, "title": res["title"], "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+
+        before = tree.children_of("全局变量")
+        _mhw, _cls, _ttl, mrc = tree.right_click_item("全局变量")
+        # Context menu has 3 items: [新建全局变量表, 导出为HMI变量, 新建文件夹] -> item 1 at ratio 0.18
+        _mouse_click_screen((mrc[0] + mrc[2]) // 2, mrc[1] + int((mrc[3] - mrc[1]) * 0.18))
+        deadline = time.perf_counter() + 3.0
+        after = before
+        while time.perf_counter() < deadline:
+            after = tree.children_of("全局变量")
+            if len(after) > len(before):
+                break
+            time.sleep(0.025)
+        if len(after) <= len(before):
+            raise RuntimeError(f"create_gvt_live did not add a variable table (items={after})")
+        created_name = next((a for a in after if a not in before), after[-1])
+
+        final_name = created_name
+        if table_name and table_name != created_name:
+            # Right-click newly created table -> item 4 of 6 ('重命名', ratio 0.58)
+            _m2, _c2, _t2, mrc2 = tree.right_click_item(created_name, parent_name="全局变量")
+            _mouse_click_screen((mrc2[0] + mrc2[2]) // 2, mrc2[1] + int((mrc2[3] - mrc2[1]) * 0.58))
+            user32 = ctypes.windll.user32
+            from ctypes import wintypes
+
+            user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+            edit_hw = 0
+            r_dead = time.perf_counter() + 1.2
+            while time.perf_counter() < r_dead:
+                edit_hw = int(user32.SendMessageW(tree.tree_hwnd, 0x110F, 0, 0))  # TVM_GETEDITCONTROL
+                if edit_hw:
+                    break
+                time.sleep(0.02)
+            if edit_hw:
+                buf = ctypes.create_unicode_buffer(table_name)
+                user32.SendMessageW(edit_hw, 0x000C, 0, ctypes.addressof(buf))  # WM_SETTEXT
+                _send_vk_chord([0x0D])  # Enter commits rename
+                _sync_ui_fence(hwnd, pre_wait_sec=0.04)
+                final_name = table_name
+            else:
+                # Fallback if AutoShop opened a modal '#32770' rename dialog
+                try:
+                    rdlg = _find_owned_dialog(hwnd, cls_contains="#32770", timeout_sec=0.8)
+                    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+                    user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+                    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+                    dlg_edit = 0
+
+                    def _fe(ch, _):
+                        nonlocal dlg_edit
+                        cbuf = ctypes.create_unicode_buffer(64)
+                        user32.GetClassNameW(ch, cbuf, 64)
+                        if cbuf.value == "Edit":
+                            dlg_edit = int(ch)
+                            return False
+                        return True
+
+                    user32.EnumChildWindows(rdlg, WNDENUMPROC(_fe), 0)
+                    if dlg_edit:
+                        buf = ctypes.create_unicode_buffer(table_name)
+                        user32.SendMessageW(dlg_edit, 0x000C, 0, ctypes.addressof(buf))
+                        btn_ok = user32.GetDlgItem(rdlg, 1)
+                        if btn_ok:
+                            user32.PostMessageW(btn_ok, 0x00F5, 0, 0)
+                        _sync_ui_fence(hwnd, pre_wait_sec=0.04)
+                        final_name = table_name
+                except TimeoutError:
+                    pass
+
+    open_res = open_project_tree_item_live(final_name, parent_name="全局变量", title_contains=title_contains, maximize=maximize)
+    return {
+        "table_name": final_name,
+        "created": True,
+        "title": open_res["title"],
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
+def create_subroutine_live(
+    sbr_name: str,
+    *,
+    title_contains: str = "",
+    maximize: bool = True,
+) -> dict[str, Any]:
+    """Create (or open existing) LD subroutine directly inside open AutoShop without restarting.
+
+    AutoShop's '插入子程序' dialog automatically prepends 'SBR_' to the entered name; this helper
+    normalizes both 'SBR_foo' and 'foo' so the resulting subroutine is always named 'SBR_foo'.
+    """
+    t0 = time.perf_counter()
+    clean = str(sbr_name).strip()
+    if not clean:
+        raise ValueError("sbr_name must not be empty")
+    if clean.upper().startswith("SBR_"):
+        full_name = "SBR_" + clean[4:]
+        short_name = clean[4:]
+    else:
+        full_name = "SBR_" + clean
+        short_name = clean
+
+    win = _select_target_autoshop(title_contains)
+    hwnd, pid = win["hwnd"], win["pid"]
+    _activate_and_send_keys(hwnd, [], maximize=maximize, settle_sec=0.03, final_wait_sec=0.04)
+
+    with _ProjectTreeSession(hwnd, pid) as tree:
+        if tree.find_item(full_name, parent_name="程序块"):
+            res = open_project_tree_item_live(full_name, parent_name="程序块", title_contains=title_contains, maximize=maximize)
+            return {"sbr_name": full_name, "created": False, "title": res["title"], "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+
+        _mhw, _cls, _ttl, mrc = tree.right_click_item("程序块")
+        # Context menu has 4 items: [程序块属性, 新建文件夹, 插入子程序(S), 插入中断子程序(I)] -> item 3 at ratio 0.625
+        _mouse_click_screen((mrc[0] + mrc[2]) // 2, mrc[1] + int((mrc[3] - mrc[1]) * 0.625))
+
+    from ctypes import wintypes
+
+    dlg = _find_owned_dialog(hwnd, cls_contains="#32770", title_contains="新建", timeout_sec=3.0)
+    user32 = ctypes.windll.user32
+    user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetDlgItem.restype = wintypes.HWND
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    # AutoShop '新建' dialog: Edit id=2816 (名称), ComboBox id=3022 (语言, default 梯形图(LD)), Button id=1 (确定)
+    edit_hw = user32.GetDlgItem(dlg, 2816)
+    if not edit_hw:
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+        def _fe(ch, _):
+            nonlocal edit_hw
+            cbuf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(ch, cbuf, 64)
+            if cbuf.value == "Edit":
+                edit_hw = int(ch)
+                return False
+            return True
+
+        user32.EnumChildWindows(dlg, WNDENUMPROC(_fe), 0)
+    if not edit_hw:
+        raise RuntimeError("Could not find subroutine name Edit control in '新建' dialog")
+
+    nbuf = ctypes.create_unicode_buffer(short_name)
+    user32.SendMessageW(edit_hw, 0x000C, 0, ctypes.addressof(nbuf))  # WM_SETTEXT
+    btn_ok = user32.GetDlgItem(dlg, 1)
+    user32.PostMessageW(btn_ok, 0x00F5, 0, 0)  # BM_CLICK
+    for _ in range(100):
+        if not user32.IsWindowVisible(dlg):
+            break
+        time.sleep(0.015)
+
+    # AutoShop automatically opens the newly created subroutine (or we open it explicitly)
+    deadline = time.perf_counter() + 2.0
+    while time.perf_counter() < deadline:
+        if f"[{full_name}]" in _get_window_title(hwnd):
+            break
+        time.sleep(0.025)
+    if f"[{full_name}]" not in _get_window_title(hwnd):
+        open_project_tree_item_live(full_name, parent_name="程序块", title_contains=title_contains, maximize=maximize)
+    _sync_ui_fence(hwnd, pre_wait_sec=0.03)
+    return {
+        "sbr_name": full_name,
+        "created": True,
+        "title": _get_window_title(hwnd),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
+def save_and_compile_live(
+    *,
+    save: bool = True,
+    compile_f7: bool = True,
+    title_contains: str = "",
+    maximize: bool = True,
+) -> dict[str, Any]:
+    """Save (Ctrl+S) and/or Compile (F7) directly inside the open AutoShop window."""
+    t0 = time.perf_counter()
+    win = _select_target_autoshop(title_contains)
+    hwnd = win["hwnd"]
+    _activate_and_send_keys(hwnd, [], maximize=maximize, settle_sec=0.03, final_wait_sec=0.04)
+    if save:
+        _send_vk_chord([0x11, ord("S")])
+        _sync_ui_fence(hwnd, pre_wait_sec=0.08)
+    if compile_f7:
+        _send_vk_chord([0x76])  # F7
+        _sync_ui_fence(hwnd, pre_wait_sec=0.12, timeout_ms=4000)
+    return {
+        "saved": save,
+        "compiled": compile_f7,
+        "title": _get_window_title(hwnd),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
