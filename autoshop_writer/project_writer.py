@@ -205,7 +205,7 @@ def instruction(text: str) -> dict:
 
 
 def timer_node(instr: str, pt: str, q_var: str, *, reset: str = "-", et: str = "-") -> dict:
-    """Construct a native 4-column/5-cell timer block node (TON / TOF / TONR)."""
+    """Construct a native Easy521 timer block node (e.g. instr='TONR'/'TOFR', pt='K500')."""
     return {
         "kind": int(NodeKind.TIMER),
         "text": f"{instr} {pt} {reset} {q_var} {et}",
@@ -470,11 +470,14 @@ def fb_var(
     category: int | VarCategory,
     *,
     initial: str = "",
-    dims: int = 0xFFFFFFFF,
-    address: int = 0,
+    dims: int = 1,
+    address: int = 0xFFFFFFFF,
     retain: int = 0,
 ) -> dict:
-    """Create a .FB variable declaration dict compatible with native_ld.encode_var."""
+    """Create a .FB variable declaration dict compatible with native_ld.encode_var.
+
+    Verified against native Easy521 .FB binaries: scalar/struct vars use dims=1, address=0xFFFFFFFF, retain=0.
+    """
     return {
         "type": type_name,
         "code": int(code),
@@ -495,8 +498,13 @@ def fc_var(
     comment: str,
     category: int | VarCategory,
 ) -> tuple[str, int, str, str, int]:
-    """Create a .FC variable declaration tuple: (type_str, code, name, comment, category)."""
-    return (type_name, int(code), name, comment, int(category))
+    """Create a .FC variable declaration tuple: (type_str, code, name, comment, category).
+
+    Native AutoShop .FC files encode primitive types (BOOL/INT/DINT/REAL) with empty type_str ''.
+    """
+    c = int(code)
+    norm_type = "" if c in (1, 2, 4, 8, 16, 32) else type_name
+    return (norm_type, c, name, comment, int(category))
 
 
 def write_io_structure(dst_dir: Path, name: str, comment: str, ref_stru: Path | None = None) -> Path:

@@ -96,10 +96,10 @@ def build_demo_project(output_dir: Path, project_name: str = "Easy521_NativeDemo
 
     # 3. Define a custom native Function Block (.FB): start/stop latch with fault interlock
     latch_vars = [
-        fb_var("BOOL", DataType.BOOL, "startIn", "启动触发信号", VarCategory.INPUT),
-        fb_var("BOOL", DataType.BOOL, "stopIn", "停止触发信号", VarCategory.INPUT),
-        fb_var("BOOL", DataType.BOOL, "faultIn", "外部故障互锁", VarCategory.INPUT),
-        fb_var("BOOL", DataType.BOOL, "runOut", "运行保持输出", VarCategory.OUTPUT),
+        fb_var("BOOL", DataType.BOOL, "startIn", "启动触发信号", VarCategory.INPUT, initial="OFF"),
+        fb_var("BOOL", DataType.BOOL, "stopIn", "停止触发信号", VarCategory.INPUT, initial="OFF"),
+        fb_var("BOOL", DataType.BOOL, "faultIn", "外部故障互锁", VarCategory.INPUT, initial="OFF"),
+        fb_var("BOOL", DataType.BOOL, "runOut", "运行保持输出", VarCategory.OUTPUT, initial="OFF"),
     ]
     latch_nets = [
         network(
@@ -120,19 +120,16 @@ def build_demo_project(output_dir: Path, project_name: str = "Easy521_NativeDemo
 
     # 4. Define a custom native Function (.FC): clamp percentage into [0.0, 100.0]
     clamp_vars = [
-        fc_var("REAL", DataType.REAL, "rawPercent", "原始百分比输入", VarCategory.INPUT),
-        fc_var("REAL", DataType.REAL, "safePercent", "限幅后百分比输出", VarCategory.OUTPUT),
+        fc_var("", DataType.REAL, "rawPercent", "原始百分比输入", VarCategory.INPUT),
+        fc_var("", DataType.REAL, "safePercent", "限幅后百分比输出", VarCategory.OUTPUT),
     ]
     clamp_nets = [
-        network("限幅低于零归零", [rung([compare_contact("FLDD<= rawPercent E0.0")], [instruction("EMOV E0.0 safePercent")])]),
-        network("限幅高于一百封顶", [rung([compare_contact("FLDD>= rawPercent E100.0")], [instruction("EMOV E100.0 safePercent")])]),
         network(
-            "正常范围透传",
+            "百分比范围限幅至零到一百",
             [
-                rung(
-                    [compare_contact("FLDD> rawPercent E0.0"), compare_contact("FLDD< rawPercent E100.0")],
-                    [instruction("EMOV rawPercent safePercent")],
-                )
+                rung([contact("TRUE")], [instruction("DEMOV rawPercent safePercent")]),
+                rung([compare_contact("FLDD<= rawPercent E0.0")], [instruction("DEMOV E0.0 safePercent")]),
+                rung([compare_contact("FLDD>= rawPercent E100.0")], [instruction("DEMOV E100.0 safePercent")]),
             ],
         ),
     ]
@@ -278,7 +275,7 @@ def build_demo_project(output_dir: Path, project_name: str = "Easy521_NativeDemo
                             )
                         ],
                     ),
-                    rung([contact("demoCtrl.running")], [timer_node("TON", "T#500ms", "runDelayDone")]),
+                    rung([contact("demoCtrl.running")], [timer_node("TONR", "K500", "runDelayDone")]),
                 ],
             ),
             network(
@@ -305,7 +302,7 @@ def build_demo_project(output_dir: Path, project_name: str = "Easy521_NativeDemo
                                 "mapDigitalOutputGroup",
                                 "outputGroup1",
                                 inputs=[("startOffset", "K0")],
-                                inouts=[("groupCommands", "outputCommands[0]"), ("groupStatus", "outputStatus[0]")],
+                                inouts=[("groupBits", "outputCommands[0]"), ("groupStatus", "outputStatus[0]")],
                             )
                         ],
                     )

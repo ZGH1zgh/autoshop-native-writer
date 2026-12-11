@@ -11,6 +11,8 @@ description: >-
 
 本技能提供**纯 Python 标准库**的汇川 AutoShop V4.12 原生二进制读写与静态质检能力，同时内置标准 Easy521 模板，并**原生支持任意用户接入自己的工程模板（BYOT — Bring Your Own Template）**。
 
+> **跨目录执行约定**：下文中 `<skill_dir>` 指本 `SKILL.md` 所在的目录。若当前工作目录是用户的业务项目而非 `<skill_dir>`，命令行统一使用 `"<skill_dir>/tools/..."`，在自定义生成脚本开头加 `sys.path.insert(0, r"<skill_dir>")`（或先执行 `pip install -e "<skill_dir>"` 安装为本地包）。
+
 ---
 
 ## 一、模板选择与接入铁律（先问/先查，再写入）
@@ -31,7 +33,7 @@ description: >-
 一旦使用非默认模板，**第一步必须先运行模板扫描器**，将用户真实接口读入上下文：
 
 ```powershell
-python -X utf8 tools/inspect_template.py "<用户模板目录或.hcpp>"
+python -X utf8 "<skill_dir>/tools/inspect_template.py" "<用户模板目录或.hcpp>"
 ```
 
 - 扫描器会自动输出机型（`GCMModal`）、AutoShop 版本、全部 `.FB`/`.FC` 的精确引脚名/方向/数据类型/注释、全部 `.stru` 结构体成员以及硬件组态；
@@ -53,7 +55,7 @@ python -X utf8 tools/inspect_template.py "<用户模板目录或.hcpp>"
 4. **静态质检门禁（三态退出码：`0` 通过 / `1` 高危违规 / `2` 解析失败）**：
 
 ```powershell
-python -X utf8 tools/audit_project.py "<输出工程目录>" --strict-hcpp
+python -X utf8 "<skill_dir>/tools/audit_project.py" "<输出工程目录>" --strict-hcpp
 ```
 
 5. **真实编译与验证边界声明**：
@@ -66,9 +68,9 @@ python -X utf8 tools/audit_project.py "<输出工程目录>" --strict-hcpp
 
 | 任务 | 命令 |
 | --- | --- |
-| 扫描任意自定义模板接口 | `python -X utf8 tools/inspect_template.py "<模板目录或.hcpp>"` |
-| 运行仓库隔离回归测试 | `python -X utf8 tests/run_tests.py` |
-| 运行高阶写入示例 | `python -X utf8 examples/02_build_custom_fb_fc_project.py --output ./out/demo` |
-| 静态质检（严格归档同步） | `python -X utf8 tools/audit_project.py "<工程目录>" --strict-hcpp` |
-| 同步重建并校验 `.hcpp` | `python -X utf8 tools/sync_hcpp.py "<工程目录>"` |
-| 查看更多技术文档 | 见 `docs/自定义模板接入指南.md`、`docs/原生文件格式与写入顺序.md`、`docs/AutoShop实操避坑与故障恢复.md` |
+| 扫描任意自定义模板接口 | `python -X utf8 "<skill_dir>/tools/inspect_template.py" "<模板目录或.hcpp>"` |
+| 运行仓库隔离回归测试 | `python -X utf8 "<skill_dir>/tests/run_tests.py"` |
+| 运行高阶写入示例 | `python -X utf8 "<skill_dir>/examples/02_build_custom_fb_fc_project.py" --output ./out/demo` |
+| 静态质检（严格归档同步） | `python -X utf8 "<skill_dir>/tools/audit_project.py" "<工程目录>" --strict-hcpp` |
+| 同步重建并校验 `.hcpp` | `python -X utf8 "<skill_dir>/tools/sync_hcpp.py" "<工程目录>"` |
+| 查看更多技术文档 | 见 `<skill_dir>/docs/自定义模板接入指南.md`、`原生文件格式与写入顺序.md`、`AutoShop实操避坑与故障恢复.md` |

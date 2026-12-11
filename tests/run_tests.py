@@ -126,9 +126,18 @@ def test_high_level_builder_and_audit(tmp_root: Path) -> None:
     assert summary["fbi_instances"] == 3
     assert summary["hcpp"]["roundtrip_ok"] is True
 
-    # Readback detailed verification
+    # Readback detailed verification (including exact .FB dims/address & .FC primitive type encoding)
     root = ET.fromstring(nh.decode_metadata((dst / "Easy521_NativeDemo.hcp").read_bytes()))
     assert root.findtext("GCMModal") == "H6UA8"
+    from autoshop_writer import native_ld as ld
+    _, _, fb_vs, _ = ld.fb_vars((dst / "simpleStartStop.FB").read_bytes())
+    assert all(v["dims"] == 1 and v["address"] == 0xFFFFFFFF and v["retain"] == 0 for v in fb_vs), fb_vs
+    fc_raw = (dst / "clampPercent.FC").read_bytes()
+    fr = ld.Reader(fc_raw, 217)
+    fr.s(); fr.take(4)
+    for _ in range(fr.i()):
+        ft, fcode, _fnm, _fcmt, _fcat, fa, fb_ = fr.s(), fr.i(), fr.s(), fr.s(), fr.i(), fr.i(), fr.i()
+        assert ft == "" and fcode == int(DataType.REAL) and fa == 0xFFFFFFFF and fb_ == 0
     reg_names = {f.findtext("FileName") for f in root.findall("file")}
     for expected in (
         "MAIN.LD", "SBR_inputMapping.LD", "SBR_demoLogic.LD", "SBR_outputMapping.LD",
