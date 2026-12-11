@@ -444,6 +444,8 @@ def find_autoshop_windows(title_contains: str = "") -> list[dict[str, Any]]:
         tbuf = ctypes.create_unicode_buffer(tlen + 2)
         user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
         title = tbuf.value
+        if not title.strip() or "autoshop" not in title.lower():
+            return True
         if title_contains and title_contains.lower() not in title.lower():
             return True
         matches.append({"hwnd": int(hwnd), "pid": int(pid.value), "title": title})
