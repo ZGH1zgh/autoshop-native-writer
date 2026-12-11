@@ -17,7 +17,14 @@ def read_ld(b,p=217):
  r=Reader(b,p);count=r.h();nodes=[]
  for k in range(count):
   start=r.p;head=r.take(44);typ=r.h();text=r.s();tail=r.take(20);extra=None
-  if struct.unpack_from('<I',head,4)[0]==14:
+  kind=struct.unpack_from('<I',head,4)[0]
+  if kind==14:
+   extra={'size':struct.unpack_from('<I',tail,16)[0],'version':r.s(),'en':r.s(),'ins':r.h(),'outs':r.h()}
+   extra['strings']=[r.s() for _ in range(r.h())]
+  elif kind==15:
+   extra={'size':struct.unpack_from('<I',tail,16)[0],'version':r.s(),'en':r.s(),'instance':r.s(),'ins':r.h(),'outs':r.h()}
+   extra['strings']=[r.s() for _ in range(r.h())]
+  elif kind==16:
    extra={'size':struct.unpack_from('<I',tail,16)[0],'version':r.s(),'en':r.s(),'ins':r.h(),'outs':r.h()}
    extra['strings']=[r.s() for _ in range(r.h())]
   nodes.append(dict(id=struct.unpack_from('<I',head)[0],head=head.hex(),type=typ,text=text,tail=tail.hex(),extra=extra,start=start,end=r.p))
@@ -25,7 +32,8 @@ def read_ld(b,p=217):
 def encode_node(n):
  b=bytes.fromhex(n['head'])+u16(n['type'])+string(n['text'])+bytes.fromhex(n['tail'])
  if n['extra']:
-  e=n['extra'];b+=string(e['version'])+string(e['en'])+u16(e['ins'])+u16(e['outs'])+u16(len(e['strings']))+b''.join(string(s) for s in e['strings'])
+  e=n['extra'];inst=string(e['instance']) if 'instance' in e else b''
+  b+=string(e['version'])+string(e['en'])+inst+u16(e['ins'])+u16(e['outs'])+u16(len(e['strings']))+b''.join(string(s) for s in e['strings'])
  return b
 def fb_vars(b):
  r=Reader(b,217);name=r.s();flags=r.take(4);count=r.i();vs=[]
@@ -185,6 +193,10 @@ def build_ld(header,networks,*,native_layout=False):
      node(k,col,actionY,w,height,part['text'],0,previous,part.get('extra'))
      if actionIndex<len(rung['actions'])-1:
       branch_mark(len(nodes)-1)
+      for branch_y in range(actionY+2,actionY+height,2):
+       ident=branch_y*100+col
+       h=struct.pack('<IIHIIHI4II',ident,8,0,col,branch_y,0,ident,0,0,0,0,0)
+       nodes.append(dict(id=ident,head=h.hex(),type=1,text='',tail=(u32(8)+u32(2)+u32(-1)+u32(0)+u32(9999)).hex(),extra=None))
      actionY+=height
     y=max(y+conditionHeight,actionY)
    if prefix:

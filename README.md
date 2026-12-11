@@ -156,7 +156,7 @@ print(summary)
 
 ## 使用边界与声明
 
-- 已实测基线为 **AutoShop V4.12.0.3** + **Easy521-0808TN**（`GCMModal=H6UA8`）。切换其他控制器型号或软件大版本时，请先在独立副本上通过 `F7` 全部编译与离线仿真验证。
+- 已实测基线为 **AutoShop V4.12.0.3** + **Easy521-0808TN**（`GCMModal=H6UA8`）：`examples/01_build_io_demo.py`（本体与扩展 IO）与 `examples/02_build_custom_fb_fc_project.py`（标准块复用 + 自定义 `.FB`/`.FC`/`.stru`/`.gvt`/`.fbi`/`TONR`）均已直接打开并一次通过 AutoShop V4.12.0.3 `F7` 全部编译（示例 02 实测 `0` 错误、`615` 步，正常产出 `Output.prg` / `userprog.prg` / `il_log.log`）。切换其他控制器型号或软件大版本时，请先在独立副本上通过 `F7` 全部编译与离线仿真验证。
 - 静态质检与文件回读通过**不替代** AutoShop 实编（`F7`）、逐拍逻辑审核与现场安全验收。操作前务必先关闭目标工程，避免覆盖磁盘改动；测试期间请勿连接或下载到未确认的实机 PLC。
 
 ## License

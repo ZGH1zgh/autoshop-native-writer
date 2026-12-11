@@ -138,6 +138,15 @@ def test_high_level_builder_and_audit(tmp_root: Path) -> None:
     for _ in range(fr.i()):
         ft, fcode, _fnm, _fcmt, _fcat, fa, fb_ = fr.s(), fr.i(), fr.s(), fr.s(), fr.i(), fr.i(), fr.i()
         assert ft == "" and fcode == int(DataType.REAL) and fa == 0xFFFFFFFF and fb_ == 0
+    # Verify multi-action rung with multi-row FB block emits vertical branch bridges (kind=8)
+    sbr_nodes, _ = ld.read_ld((dst / "SBR_demoLogic.LD").read_bytes())
+    by_id = {n["id"]: n for n in sbr_nodes}
+    fb_node = next(n for n in sbr_nodes if "CALL_FB simpleStartStop" in n["text"])
+    fb_y, fb_x = fb_node["id"] // 100, fb_node["id"] % 100
+    for bridge_y in (fb_y + 2, fb_y + 4, fb_y + 6):
+        bridge_id = bridge_y * 100 + fb_x
+        assert bridge_id in by_id, f"Missing WIRE_V bridge node at y={bridge_y}, x={fb_x}"
+        assert int.from_bytes(bytes.fromhex(by_id[bridge_id]["head"])[4:8], "little") == 8
     reg_names = {f.findtext("FileName") for f in root.findall("file")}
     for expected in (
         "MAIN.LD", "SBR_inputMapping.LD", "SBR_demoLogic.LD", "SBR_outputMapping.LD",
