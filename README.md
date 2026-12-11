@@ -23,6 +23,9 @@
    - `AutoShopProjectBuilder` 支持 `显式参数 > 环境变量 / autoshop.template.json > 内置默认` 三层模板覆盖，支持直接传入 `.hcpp` 或其他汇川机型空白工程作为底座（详见 [自定义模板接入指南](docs/自定义模板接入指南.md)）。
 4. **原生二进制静态质检（`autoshop_writer.auditor` / `tools/audit_project.py`）**：
    - 三态退出码（`0` 通过 / `1` 检出高危违规 / `2` 解析失败），检查 `.hcp` 解码、`.hcpp` 完整性与同步、`.gvt`/`.stru`/`.LD` 注释完整率与禁忌符、物理点 `X/Y` 隔离、双 `OUT` 线圈写冲突、`MPS/MPP` 平衡、浮点精确相等告警等。
+5. **实时剪贴板热粘贴（Mode 2）与原地增量修改（不再每次小改动重造一版）**：
+   - **`autoshop_writer.clipboard_live` / `tools/live_paste.py`**：支持向**已打开的 AutoShop V4.12 工程**实时直贴梯形图网络（原生 `LD Clip Format V3`，含图形 FB/FC、`TONR` 与并联分支）及全局变量行（原生 `H530 UDV Clip Format`），默认 Mode 2 自动核对 `AutoShop.exe` 窗口、发送 `Ctrl+V`（可选 `--compile` 触发 `F7`）并自动恢复原剪贴板，也支持 `--clipboard-only` 零抢焦点备贴；
+   - **`AutoShopProjectPatcher` / `tools/patch_project.py`**：针对已有关闭工程做单文件原地增量修改（增改单个 `.LD`/`.gvt`/`.FB`/`.FC`/`.stru`/注释），未动到的全部文件逐字节保留，内置 `.autoshop_backups/` 快照与一键 `rollback_last_patch`。
 
 ---
 
@@ -35,6 +38,8 @@ autoshop-native-writer/
 ├── autoshop_writer/                  # 独立 Python 包（仅依赖标准库）
 │   ├── __init__.py                   # 统一导出高阶 API、模板扫描与底层模块
 │   ├── project_writer.py             # 高阶编排器 AutoShopProjectBuilder（支持 BYOT 三层覆盖）
+│   ├── project_patcher.py            # 原地增量补丁器 AutoShopProjectPatcher 与一键回滚
+│   ├── clipboard_live.py             # Mode 2 原生剪贴板热粘贴引擎（LD Clip Format V3 / H530 UDV）
 │   ├── template_inspector.py         # 任意模板目录 / .hcpp 接口自动扫描器
 │   ├── native_ld.py                  # .LD / .FB 变量编解码与梯形图布局引擎
 │   ├── native_helpers.py             # 原生读回、.hcp 加解密、图形 FB/FC 调用
@@ -43,6 +48,8 @@ autoshop-native-writer/
 │   └── auditor.py                    # 原生二进制静态质检模块
 ├── tools/
 │   ├── inspect_template.py           # CLI 模板接口扫描器（输出 Markdown / JSON）
+│   ├── live_paste.py                 # CLI 实时剪贴板热粘贴（默认 Mode 2 自动直贴 + 还原剪贴板）
+│   ├── patch_project.py              # CLI 原地增量修改与回滚工具
 │   ├── buildEasy521Io.py             # Easy521 本体与 GL20 扩展 IO 样例生成器
 │   ├── audit_project.py              # CLI 静态质检入口
 │   └── sync_hcpp.py                  # CLI .hcpp 同步与逐字节校验工具
@@ -51,10 +58,12 @@ autoshop-native-writer/
 │   └── reference/                    # 空白底座、.hcpp 种子与原生格式参考样件
 ├── examples/
 │   ├── 01_build_io_demo.py           # 生成本体 8入8出 与 扩展 16入8出 IO 样例
-│   └── 02_build_custom_fb_fc_project.py # 综合演示：标准块复用 + 自定义 STRU/FB/FC/GVT/LD
+│   ├── 02_build_custom_fb_fc_project.py # 综合演示：标准块复用 + 自定义 STRU/FB/FC/GVT/LD
+│   └── 03_live_paste_and_patch_demo.py  # 演示原地增量补丁/回滚与 Mode 2 实时剪贴板热贴
 ├── docs/
 │   ├── 快速开始.md
 │   ├── 自定义模板接入指南.md
+│   ├── 实时热粘贴与原地增量修改.md
 │   ├── 原生文件格式与写入顺序.md
 │   ├── 功能块与实例复现指南.md
 │   └── AutoShop实操避坑与故障恢复.md
@@ -150,6 +159,7 @@ print(summary)
 - [Agent Skill 入口 (SKILL.md)](SKILL.md)
 - [快速开始](docs/快速开始.md)
 - [自定义模板接入指南（BYOT）](docs/自定义模板接入指南.md)
+- [实时热粘贴（Mode 2）与原地增量修改指南](docs/实时热粘贴与原地增量修改.md)
 - [原生文件格式与写入顺序](docs/原生文件格式与写入顺序.md)
 - [功能块与实例复现指南](docs/功能块与实例复现指南.md)
 - [AutoShop 实操避坑与故障恢复](docs/AutoShop实操避坑与故障恢复.md)

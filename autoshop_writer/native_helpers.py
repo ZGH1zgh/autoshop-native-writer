@@ -111,7 +111,10 @@ def global_records(raw):
         start = reader.p
         comment = reader.s()
         comment_field = (comment, start, reader.p)
-        reader.take(13 if kind == 128 else 12)
+        assert reader.take(3) == b'\xff\xfe\xff'
+        alias_len = reader.take(1)[0]
+        reader.take(alias_len * 2)
+        reader.take(9 if kind == 128 else 8)
         size = 0
         if kind == 128:
             assert reader.i() == 128
@@ -120,6 +123,8 @@ def global_records(raw):
             if element_kind in (64, 256):
                 reader.s()
             reader.take(12)
+        elif kind in (64, 256):
+            reader.s()
         fields[name] = ((initial_field, comment_field, size), raw[record_start:reader.p])
     assert reader.p == len(raw)
     return fields

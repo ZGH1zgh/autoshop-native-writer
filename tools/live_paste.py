@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Mode 2 live clipboard hot-paste CLI for an already-open AutoShop V4.12 project.
+
+Default behavior (Mode 2):
+  - Encodes ladder networks ('LD Clip Format V3') or GVT rows ('H530 UDV Clip Format')
+  - Snapshots user's current text clipboard
+  - Verifies unique AutoShop.exe window -> activates -> sends Ctrl+V (optional --compile sends F7)
+  - Restores user's original text clipboard cleanly
+
+Pass --clipboard-only to only load Windows clipboard without switching focus or sending Ctrl+V.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from autoshop_writer import (
+    live_paste_gvt,
+    live_paste_ladder,
+    read_autoshop_clipboard,
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="AutoShop V4.12 实时剪贴板热粘贴工具（默认 Mode 2 自动直贴 + 还原原剪贴板）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_ld = sub.add_parser("ladder", help="向已打开的梯形图（.LD/.FB/.FC）实时粘贴一个或多个网络")
+    p_ld.add_argument("--spec", type=Path, required=True, help="JSON 文件路径（列表形式的 network/alternatives 结构）")
+    p_ld.add_argument("--title", default="", help="可选：当打开多个 AutoShop 窗口时按标题关键字过滤")
+    p_ld.add_argument("--clipboard-only", action="store_true", help="仅写入剪贴板，不自动切窗口按 Ctrl+V")
+    p_ld.add_argument("--no-maximize", action="store_true", help="保持 AutoShop 当前窗口大小，不自动最大化")
+    p_ld.add_argument("--compile", action="store_true", help="自动粘贴后顺手按 F7 全部编译")
+    p_ld.add_argument("--no-restore", action="store_true", help="自动粘贴后不恢复用户原有文本剪贴板")
+    p_ld.add_argument("--max-cond-w", type=int, default=18, help="梯形图单支路最大条件列宽（默认 18）")
+
+    p_gvt = sub.add_parser("gvt", help="向已打开的全局变量表（.gvt）实时粘贴一行或多行变量")
+    p_gvt.add_argument("--spec", type=Path, required=True, help="JSON 文件路径（列表形式的变量字典）")
+    p_gvt.add_argument("--title", default="", help="可选：按 AutoShop 窗口标题关键字过滤")
+    p_gvt.add_argument("--clipboard-only", action="store_true", help="仅写入剪贴板，不自动切窗口按 Ctrl+V")
+    p_gvt.add_argument("--no-maximize", action="store_true", help="保持 AutoShop 当前窗口大小，不自动最大化")
+    p_gvt.add_argument("--compile", action="store_true", help="自动粘贴后顺手按 F7 全部编译")
+    p_gvt.add_argument("--no-restore", action="store_true", help="自动粘贴后不恢复用户原有文本剪贴板")
+
+    sub.add_parser("inspect", help="解码并查看当前 Windows 剪贴板中的 AutoShop 原生数据")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "inspect":
+        info = read_autoshop_clipboard()
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    raw = json.loads(args.spec.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError(f"{args.spec} must contain a JSON array")
+
+    if args.cmd == "ladder":
+        res = live_paste_ladder(
+            raw,
+            auto_paste=not args.clipboard_only,
+            maximize=not args.no_maximize,
+            title_contains=args.title,
+            trigger_compile=args.compile,
+            restore_clipboard=not args.no_restore,
+            max_cond_w=args.max_cond_w,
+        )
+    else:
+        res = live_paste_gvt(
+            raw,
+            auto_paste=not args.clipboard_only,
+            maximize=not args.no_maximize,
+            title_contains=args.title,
+            trigger_compile=args.compile,
+            restore_clipboard=not args.no_restore,
+        )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

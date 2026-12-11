@@ -18,6 +18,7 @@ sys.path.insert(0, str(REPO_ROOT / "examples"))
 
 from autoshop_writer import (
     AutoShopProjectBuilder,
+    AutoShopProjectPatcher,
     AuditParseError,
     DataType,
     VarCategory,
@@ -27,6 +28,10 @@ from autoshop_writer import (
     coil,
     compare_contact,
     contact,
+    decode_gvt_clipboard,
+    decode_ld_clipboard,
+    encode_gvt_clipboard,
+    encode_ld_clipboard,
     falling_contact,
     fb_call,
     fb_var,
@@ -38,14 +43,17 @@ from autoshop_writer import (
     inspect_template,
     instruction,
     native_helpers as nh,
+    nc_contact,
     network,
     patch_ethercat_axis_name,
     primitive_array_var,
     render_template_markdown,
     resolve_template_paths,
     rising_contact,
+    rollback_last_patch,
     rung,
     scalar_var,
+    sha256_bytes,
     struct_var,
     sync_hcpp,
     timer_node,
@@ -451,6 +459,110 @@ def test_nested_calls_branches_and_duplicates(tmp_root: Path) -> None:
     print("[PASS] test_nested_calls_branches_and_duplicates")
 
 
+def test_clipboard_codecs_and_inplace_patcher(tmp_root: Path) -> None:
+    # 1. LD Clip Format V3 roundtrip (multi-network: FB call + FC call + TONR + alternatives)
+    nets = [
+        network(
+            "剪贴板复杂网络1",
+            [
+                rung(
+                    [contact("TRUE")],
+                    [
+                        fb_call(
+                            "simpleStartStop",
+                            "startStopFb",
+                            inputs=[("startIn", "startMerged"), ("stopIn", "stopMerged"), ("faultIn", "estopFault")],
+                            outputs=[("runOut", "demoCtrl.running")],
+                        )
+                    ],
+                ),
+                rung(
+                    [contact("TRUE")],
+                    [
+                        fc_call("clampPercent", inputs=[("rawPercent", "demoCtrl.speedPercent")], outputs=[("safePercent", "appliedSpeed")]),
+                    ],
+                ),
+                rung([contact("enableDrive")], [timer_node("TONR", "K300", "diagFlags[1]")]),
+            ],
+        ),
+        {
+            "comment": "剪贴板并联分支2",
+            "alternatives": [[contact("enableDrive")], [nc_contact("estopFault")]],
+            "result": [coil("diagFlags[0]")],
+        },
+    ]
+    ld_blob = encode_ld_clipboard(nets)
+    decoded_ld = decode_ld_clipboard(ld_blob)
+    assert decoded_ld["node_count"] >= 9
+    texts = [n["text"] for n in decoded_ld["nodes"]]
+    assert any("CALL_FB simpleStartStop" in t for t in texts)
+    assert any("CALL_FC clampPercent" in t for t in texts)
+    tonr_clip = next(n for n in decoded_ld["nodes"] if "TONR K300" in n["text"])
+    assert tonr_clip["width"] == 4, f"Expected timer width=4 to avoid stray WIRE_H, got {tonr_clip['width']}"
+
+    # 2. H530 UDV Clip Format roundtrip & forbidden delimiter rejection
+    udv_blob, tsv = encode_gvt_clipboard(
+        [
+            {"name": "aiHotReal", "type": "REAL", "initial": "12.5", "retain": True, "comment": "热贴浮点"},
+            ("aiHotFlag", "BOOL", "OFF", False, "热贴标志"),
+        ]
+    )
+    decoded_rows = decode_gvt_clipboard(udv_blob)
+    assert len(decoded_rows) == 2
+    assert decoded_rows[0][0] == "aiHotReal" and decoded_rows[0][1] == "REAL" and decoded_rows[0][4] == "保持"
+    assert decoded_rows[1][0] == "aiHotFlag" and decoded_rows[1][4] == "不保持"
+    assert "aiHotReal\tREAL" in tsv
+    try:
+        encode_gvt_clipboard([("badVar", "BOOL", "OFF", "非法(注释)")])
+        raise AssertionError("Should reject forbidden GVT comment delimiter")
+    except ValueError:
+        pass
+
+    # 3. AutoShopProjectPatcher in-place modification & rollback
+    demo = load_module(REPO_ROOT / "examples" / "02_build_custom_fb_fc_project.py", "demo02_patch")
+    dst = tmp_root / "PatchTarget"
+    demo.build_demo_project(dst, "PatchTarget")
+
+    before_hashes = {
+        p.name: sha256_bytes(p.read_bytes())
+        for p in dst.iterdir()
+        if p.is_file() and p.suffix.lower() != ".hcpp"
+    }
+
+    patcher = AutoShopProjectPatcher(dst)
+    patcher.upsert_gvt_vars("LogicFlags", [scalar_var(DataType.REAL, "patchGain", "1.5", "原地新增浮点", retain=True)])
+    patcher.update_gvt_comment("HmiControl", "appliedSpeed", "原地微调速度注释")
+    patcher.upsert_subroutine(
+        "SBR_patchDiag",
+        [network("原地增量新增诊断", [rung([contact("enableDrive")], [coil("diagFlags[0]")])])],
+        folder="02_工艺逻辑",
+    )
+    rep = patcher.commit(backup=True, sync_archive=True, verify=True, check_not_open=False)
+    assert "SBR_patchDiag.LD" in rep["added"]
+    assert "LogicFlags.gvt" in rep["modified"] and "HmiControl.gvt" in rep["modified"]
+    assert rep["hcpp"]["roundtrip_ok"] is True
+
+    # Confirm untouched files are byte-for-byte identical
+    for untouched in ("MAIN.LD", "SBR_inputMapping.LD", "SBR_demoLogic.LD", "inputs.gvt", "outputs.gvt", "simpleStartStop.FB"):
+        assert sha256_bytes((dst / untouched).read_bytes()) == before_hashes[untouched], f"Unexpectedly touched {untouched}"
+
+    # Confirm GVT merge preserved existing vars including STRUCT demoCtrl in HmiControl.gvt
+    lf_names = [row[0] for row in nh.gv(dst / "LogicFlags.gvt")]
+    assert "startMerged" in lf_names and "patchGain" in lf_names
+    hmi_rows = {row[0]: row for row in nh.gv(dst / "HmiControl.gvt")}
+    assert "demoCtrl" in hmi_rows and hmi_rows["appliedSpeed"][4] == "原地微调速度注释"
+    assert audit_project_data(dst, strict_hcpp=True)["status"] == "PASS"
+
+    # Rollback restores exact pre-patch state!
+    rb = rollback_last_patch(dst, sync_archive=True)
+    assert "SBR_patchDiag.LD" in rb["removed"]
+    assert not (dst / "SBR_patchDiag.LD").exists()
+    for fn, expected_sha in before_hashes.items():
+        assert sha256_bytes((dst / fn).read_bytes()) == expected_sha, f"Rollback mismatch for {fn}"
+    assert rb["hcpp"]["roundtrip_ok"] is True
+    print("[PASS] test_clipboard_codecs_and_inplace_patcher")
+
+
 def main() -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="autoshop-writer-tests-"))
     try:
@@ -460,6 +572,7 @@ def main() -> int:
         test_negative_guards_and_auditor_rules(tmp_root)
         test_template_inspector_and_byot(tmp_root)
         test_nested_calls_branches_and_duplicates(tmp_root)
+        test_clipboard_codecs_and_inplace_patcher(tmp_root)
         print("\nALL TESTS PASSED!")
         return 0
     finally:

@@ -3,6 +3,21 @@
 
 from . import hcpptool, ldstruct, ldtool, native_helpers, native_ld
 from .auditor import AuditParseError, audit_project_data
+from .clipboard_live import (
+    GVT_CLIP_FORMAT_NAME,
+    LD_CLIP_FORMAT_NAME,
+    decode_gvt_clipboard,
+    decode_ld_clipboard,
+    encode_gvt_clipboard,
+    encode_ld_clipboard,
+    find_autoshop_windows,
+    live_paste_gvt,
+    live_paste_ladder,
+    read_autoshop_clipboard,
+    restore_clipboard_text,
+    snapshot_clipboard_text,
+)
+from .project_patcher import AutoShopProjectPatcher, rollback_last_patch
 from .template_inspector import inspect_template, read_block_interface, render_template_markdown
 from .project_writer import (
     AutoShopProjectBuilder,
@@ -57,6 +72,20 @@ __all__ = [
     "ldstruct",
     "AuditParseError",
     "audit_project_data",
+    "LD_CLIP_FORMAT_NAME",
+    "GVT_CLIP_FORMAT_NAME",
+    "encode_ld_clipboard",
+    "decode_ld_clipboard",
+    "encode_gvt_clipboard",
+    "decode_gvt_clipboard",
+    "find_autoshop_windows",
+    "snapshot_clipboard_text",
+    "restore_clipboard_text",
+    "live_paste_ladder",
+    "live_paste_gvt",
+    "read_autoshop_clipboard",
+    "AutoShopProjectPatcher",
+    "rollback_last_patch",
     "inspect_template",
     "read_block_interface",
     "render_template_markdown",

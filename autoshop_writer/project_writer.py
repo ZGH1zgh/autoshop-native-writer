@@ -206,10 +206,13 @@ def instruction(text: str) -> dict:
 
 def timer_node(instr: str, pt: str, q_var: str, *, reset: str = "-", et: str = "-") -> dict:
     """Construct a native Easy521 timer block node (e.g. instr='TONR'/'TOFR', pt='K500')."""
+    # Native AutoShop timer box width is 4 for normal operands and 5 only for long right-side names (>18 chars).
+    # Overshooting width causes AutoShop paste to backfill a stray trailing WIRE_H (kind=7) cell.
+    width = 5 if max(len(q_var), len(et)) > 18 else 4
     return {
         "kind": int(NodeKind.TIMER),
         "text": f"{instr} {pt} {reset} {q_var} {et}",
-        "width": 5,
+        "width": width,
         "height": 6,
         "extra": {
             "version": "0.02",
