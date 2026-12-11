@@ -341,6 +341,8 @@ def snapshot_clipboard_text() -> str | None:
         return raw.decode("utf-16le", errors="ignore").split("\x00", 1)[0]
     finally:
         user32.CloseClipboard()
+    # Allow Windows 11 Clipboard History / WM_CLIPBOARDUPDATE observers to release lock before Ctrl+V
+    time.sleep(0.025)
 
 
 def _put_clipboard_items(items: list[tuple[int, bytes, int]]) -> None:
@@ -365,6 +367,8 @@ def _put_clipboard_items(items: list[tuple[int, bytes, int]]) -> None:
                 raise RuntimeError(f"SetClipboardData(fmt={fmt_id}) failed")
     finally:
         user32.CloseClipboard()
+    # Allow Windows 11 Clipboard History / WM_CLIPBOARDUPDATE observers to release lock before Ctrl+V
+    time.sleep(0.025)
 
 
 def restore_clipboard_text(text: str | None) -> None:
@@ -526,6 +530,64 @@ def _send_vk_sequence(steps: list[tuple[int, int]]) -> None:
     sent = ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
     if sent != len(events):
         raise RuntimeError(f"SendInput sent {sent}/{len(events)} key sequence events")
+
+
+def _dismiss_transient_paste_error(main_hwnd: int) -> bool:
+    """Detect and dismiss AutoShop's transient clipboard-lock popup ('操作失败') if present."""
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetDlgItem.restype = wintypes.HWND
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    err_dlg = 0
+
+    def _find(w, _):
+        nonlocal err_dlg
+        if not user32.IsWindowVisible(w):
+            return True
+        if int(user32.GetWindow(w, 4) or 0) != main_hwnd:
+            return True
+        cbuf = ctypes.create_unicode_buffer(64)
+        tbuf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(w, cbuf, 64)
+        user32.GetWindowTextW(w, tbuf, 128)
+        if cbuf.value == "#32770" and "AutoShop" in tbuf.value:
+            err_dlg = int(w)
+            return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_find), 0)
+    if not err_dlg:
+        return False
+    btn = user32.GetDlgItem(err_dlg, 2) or user32.GetDlgItem(err_dlg, 1)
+    if btn:
+        user32.PostMessageW(btn, 0x00F5, 0, 0)  # BM_CLICK
+        for _ in range(60):
+            if not user32.IsWindowVisible(err_dlg):
+                break
+            time.sleep(0.015)
+    return True
+
+
+def _paste_clip_reliable(main_hwnd: int, fmt_id: int, clip_bytes: bytes, *, wait_sec: float) -> None:
+    """Write clip_bytes, send Ctrl+V, sync with WM_NULL, and auto-retry once on transient OS clipboard contention."""
+    for attempt in range(2):
+        _put_clipboard_items([(fmt_id, clip_bytes, max(8192, len(clip_bytes) + 128))])
+        _send_vk_chord([0x11, ord("V")])
+        _sync_ui_fence(main_hwnd, pre_wait_sec=wait_sec)
+        if not _dismiss_transient_paste_error(main_hwnd):
+            return
+        if attempt == 0:
+            time.sleep(0.08)
 
 
 def _sync_ui_fence(hwnd: int, *, pre_wait_sec: float = 0.016, timeout_ms: int = 800, passes: int = 2) -> bool:
@@ -998,9 +1060,7 @@ def live_paste_ladder(
                 t0 = time.perf_counter()
                 if has_branches or not elem_clips:
                     # Preserve exact parallel branch topology atomically
-                    _put_clipboard_items([(fmt_ld, full_clip, max(8192, len(full_clip) + 128))])
-                    _send_vk_chord([0x11, ord("V")])
-                    _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.22, float(network_delay_sec)))
+                    _paste_clip_reliable(main_hwnd, fmt_ld, full_clip, wait_sec=max(0.22, float(network_delay_sec)))
                     # Advance cursor cleanly onto next empty anchor header in ONE batched SendInput
                     if idx < len(prepared) - 1:
                         cur_y = 1
@@ -1019,9 +1079,7 @@ def live_paste_ladder(
                     continue
 
                 # 1. Pre-allocate empty network frame with exact title & row height above Empty Anchor 1
-                _put_clipboard_items([(fmt_ld, hdr_clip, 8192)])
-                _send_vk_chord([0x11, ord("V")])
-                _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.18, float(element_delay_sec) * 1.4))
+                _paste_clip_reliable(main_hwnd, fmt_ld, hdr_clip, wait_sec=max(0.18, float(element_delay_sec) * 1.4))
 
                 # 2. Step DOWN once from selected network header into (x=0, y=1)
                 _send_vk_sequence([(0x28, 1)])  # VK_DOWN
@@ -1054,12 +1112,10 @@ def live_paste_ladder(
                     if nav_seq:
                         _send_vk_sequence(nav_seq)
                         _sync_ui_fence(main_hwnd, pre_wait_sec=0.048, passes=1)
-                    _put_clipboard_items([(fmt_ld, e_clip, max(8192, len(e_clip) + 128))])
-                    _send_vk_chord([0x11, ord("V")])
                     prev_elem_w = max(1, int(e["w"]))
                     is_heavy = int(e["kind"]) in (14, 15, 16)
                     wait_s = max(0.21, float(element_delay_sec) * 1.6) if is_heavy else max(0.12, float(element_delay_sec))
-                    _sync_ui_fence(main_hwnd, pre_wait_sec=wait_s)
+                    _paste_clip_reliable(main_hwnd, fmt_ld, e_clip, wait_sec=wait_s)
 
                 # 4. Return to col 0 and step straight onto Empty Anchor 1 header (y = net_max_y + 1) in ONE batch
                 if idx < len(prepared) - 1:
@@ -1105,9 +1161,7 @@ def live_paste_ladder(
             for idx, (net, net_payload) in enumerate(zip(networks, per_net_payloads)):
                 t0 = time.perf_counter()
                 click_xy = _select_next_anchor_header(view_rect, first_network=(idx == 0))
-                _put_clipboard_items([(fmt_ld, net_payload, max(8192, len(net_payload) + 128))])
-                _send_vk_chord([0x11, ord("V")])  # Ctrl+V
-                _sync_ui_fence(main_hwnd, pre_wait_sec=max(0.22, float(network_delay_sec)))
+                _paste_clip_reliable(main_hwnd, fmt_ld, net_payload, wait_sec=max(0.22, float(network_delay_sec)))
                 stream_trace.append(
                     {
                         "index": idx + 1,
@@ -1454,6 +1508,8 @@ def read_autoshop_clipboard() -> dict[str, Any]:
         return {"format": None, "empty": True}
     finally:
         user32.CloseClipboard()
+    # Allow Windows 11 Clipboard History / WM_CLIPBOARDUPDATE observers to release lock before Ctrl+V
+    time.sleep(0.025)
 
 
 # ---------------------------------------------------------------------------
